@@ -10,6 +10,7 @@ import { validatePassword } from '@/lib/api/validation'
 import { clearUserCache } from './profile'
 import { getSolvedProblemCount } from './solved-count'
 import { isBuiltinAvatar } from './avatar-config'
+import { isCosAvatarUrl } from '@/lib/storage/cos-url'
 import { isNonFinalSubmissionStatus } from '@/lib/constants/submission-status'
 
 /* ============================================================================
@@ -334,6 +335,7 @@ export async function updateCurrentUserBasic(
     const ok =
       data.avatar === '' ||
       data.avatar.startsWith('/uploads/avatars/') ||
+      isCosAvatarUrl(data.avatar) ||
       isBuiltinAvatar(data.avatar)
     if (!ok) {
       throw AppError.badRequest('INVALID_AVATAR', '头像地址不合法')

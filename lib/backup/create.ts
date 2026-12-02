@@ -17,6 +17,8 @@ import { getBackupDb } from './mongo'
 import { ensureDir, listFilesRecursively } from './archive'
 import { updateJob, finishJob, failJob } from './jobs'
 import { collectCurrentSecrets, encryptSecrets } from './secrets'
+import { isCosConfigured, uploadFileToCos, cleanupExpiredCosObjects } from '@/lib/storage/cos'
+import { COS_BACKUP_KEY_PREFIX } from '@/lib/storage/cos-url'
 import { logger } from '@/lib/logger'
 
 export interface CreateBackupOptions {
@@ -168,6 +170,24 @@ export async function runBackup(
     await rm(tmpDir, { recursive: true, force: true })
 
     await cleanupExpiredBackups(cfg.dir, cfg.keepDays, cfg.keepCount)
+
+    // COS 同步（手动 / 自动备份共用）：失败仅告警，不回滚已完成的本地备份
+    if (isCosConfigured()) {
+      progress('upload', 95, '正在上传备份包到 COS...')
+      try {
+        const key = `${COS_BACKUP_KEY_PREFIX}/${meta.fileName}`
+        await uploadFileToCos(key, join(cfg.dir, meta.fileName), 'application/gzip')
+        logger.info('[backup] 备份包已上传 COS', { key })
+      } catch (error) {
+        logger.warn('[backup] 备份包上传 COS 失败（本地备份保留）', {
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+
+      // 清理云端超过保留天数的备份（与本地 BACKUP_KEEP_DAYS 一致，默认 7 天）
+      await cleanupExpiredCosObjects(`${COS_BACKUP_KEY_PREFIX}/`, cfg.keepDays)
+    }
+
     progress('pack', 100, '备份完成')
     finishJob(jobId, { fileName: meta.fileName, sizeBytes })
     return { fileName: meta.fileName, sizeBytes }

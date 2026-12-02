@@ -613,6 +613,10 @@ app
     await import('./lib/judge/init')
     logger.info('评测 Worker 启动完成')
 
+    // 每日自动备份调度器（BACKUP_AUTO_ENABLED=true 时生效；与手动备份共用任务互斥）
+    const { startAutoBackupScheduler } = await import('./lib/backup/scheduler')
+    startAutoBackupScheduler()
+
     httpServer.listen(port, hostname, () => {
       logger.info(`服务器运行在 http://${hostname}:${port}`)
       logger.info(`WebSocket 服务在 ws://${hostname}:${port}/socket.io`)

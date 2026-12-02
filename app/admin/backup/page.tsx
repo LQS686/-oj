@@ -11,6 +11,8 @@ import {
   RefreshCw,
   KeyRound,
   HardDrive,
+  Clock,
+  Cloud,
 } from 'lucide-react'
 
 interface BackupItem {
@@ -24,11 +26,29 @@ interface BackupItem {
   siteUrl: string
 }
 
+interface AutoBackupStatus {
+  enabled: boolean
+  schedule: string
+  nextRunAt: string | null
+  lastBackupAt: string | null
+  running: boolean
+  cosUpload: boolean
+  lastError: string | null
+}
+
 interface BackupConfig {
   dir: string
   keepDays: number
   keepCount: number
   maxSizeMb: number
+  auto?: AutoBackupStatus
+}
+
+interface CosBackupItem {
+  key: string
+  name: string
+  sizeBytes: number
+  lastModified: string
 }
 
 interface JobState {
@@ -46,6 +66,8 @@ export default function AdminBackupPage() {
   const [creating, setCreating] = useState(false)
   const [passphrase, setPassphrase] = useState('')
   const [job, setJob] = useState<JobState | null>(null)
+  const [cosEnabled, setCosEnabled] = useState(false)
+  const [cosItems, setCosItems] = useState<CosBackupItem[]>([])
   const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null)
 
   const loadList = useCallback(async () => {
@@ -58,13 +80,27 @@ export default function AdminBackupPage() {
     }
   }, [])
 
+  const loadCosList = useCallback(async () => {
+    try {
+      const res = await fetchWithCookie('/api/admin/backup?action=cos-list')
+      const data = await res.json()
+      if (data.success) {
+        setCosEnabled(!!data.data?.enabled)
+        setCosItems(data.data?.items || [])
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
   useEffect(() => {
     let cancelled = false
     // 配置与备份列表互不依赖，并行请求，避免串行等待两次文件系统扫描
     void (async () => {
-      const [configResult, listResult] = await Promise.allSettled([
+      const [configResult, listResult, cosResult] = await Promise.allSettled([
         fetchWithCookie('/api/admin/backup?action=config'),
         fetchWithCookie('/api/admin/backup?action=list'),
+        fetchWithCookie('/api/admin/backup?action=cos-list'),
       ])
       if (cancelled) return
       try {
@@ -79,6 +115,17 @@ export default function AdminBackupPage() {
         if (listResult.status === 'fulfilled') {
           const data = await listResult.value.json()
           if (!cancelled && data.success) setItems(data.data?.items || [])
+        }
+      } catch {
+        /* ignore */
+      }
+      try {
+        if (cosResult.status === 'fulfilled') {
+          const data = await cosResult.value.json()
+          if (!cancelled && data.success) {
+            setCosEnabled(!!data.data?.enabled)
+            setCosItems(data.data?.items || [])
+          }
         }
       } catch {
         /* ignore */
@@ -101,6 +148,7 @@ export default function AdminBackupPage() {
             if (data.data.status === 'done' || data.data.status === 'error') {
               if (pollTimer.current) clearInterval(pollTimer.current)
               loadList()
+              loadCosList()
             }
           }
         } catch {
@@ -108,7 +156,7 @@ export default function AdminBackupPage() {
         }
       }, 1000)
     },
-    [loadList]
+    [loadList, loadCosList]
   )
 
   const handleCreate = async () => {
@@ -168,13 +216,33 @@ export default function AdminBackupPage() {
     <div className="mx-auto w-full max-w-none space-y-6">
       {/* 只读配置提示 */}
       {config && (
-        <div className="flex items-center gap-2 rounded-xl border border-border bg-background-secondary px-4 py-3 text-xs text-muted-foreground">
-          <HardDrive className="w-4 h-4 shrink-0" />
-          <span>
-            备份目录：<code className="font-mono text-foreground">{config.dir}</code> ｜ 保留天数：
-            {config.keepDays} 天 ｜ 保留份数：{config.keepCount} 份 ｜ 单包上限：
-            {config.maxSizeMb} MB
-          </span>
+        <div className="space-y-1.5 rounded-xl border border-border bg-background-secondary px-4 py-3 text-xs text-muted-foreground">
+          <div className="flex items-center gap-2">
+            <HardDrive className="w-4 h-4 shrink-0" />
+            <span>
+              备份目录：<code className="font-mono text-foreground">{config.dir}</code> ｜ 保留天数：
+              {config.keepDays} 天 ｜ 保留份数：{config.keepCount} 份 ｜ 单包上限：
+              {config.maxSizeMb} MB
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Clock className="w-4 h-4 shrink-0" />
+            <span>
+              {config.auto?.enabled
+                ? `自动备份：每天 ${config.auto.schedule}${
+                    config.auto.cosUpload ? '，备份包上传 COS' : '（仅本地）'
+                  }${
+                    config.auto.nextRunAt
+                      ? ` ｜ 下次：${new Date(config.auto.nextRunAt).toLocaleString()}`
+                      : ''
+                  }${
+                    config.auto.lastBackupAt
+                      ? ` ｜ 最近：${new Date(config.auto.lastBackupAt).toLocaleString()}`
+                      : ''
+                  }`
+                : '自动备份：未启用（在 .env 设置 BACKUP_AUTO_ENABLED=true 开启）'}
+            </span>
+          </div>
         </div>
       )}
 
@@ -224,7 +292,8 @@ export default function AdminBackupPage() {
             )}
             {done && (
               <p className="rounded-xl border border-success/30 bg-success/5 p-3 text-sm text-success">
-                备份完成，已生成到下方列表，可点击「下载」保存到本地。
+                备份完成，已生成到下方列表，可点击「下载」保存到本地
+                {cosEnabled ? '；已配置 COS，备份包已同步上传' : ''}。
               </p>
             )}
             {failed && (
@@ -289,6 +358,57 @@ export default function AdminBackupPage() {
           )}
         </section>
       </div>
+
+      {/* COS 云端历史备份（自动备份上传的私有对象） */}
+      {cosEnabled && (
+        <section className="card rounded-2xl border border-border bg-background-secondary p-5">
+          <div className="mb-4 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Cloud className="w-5 h-5 text-primary" />
+              <h2 className="text-subsection-title font-semibold text-foreground">
+                云端历史备份（COS）
+              </h2>
+            </div>
+            <button
+              onClick={() => loadCosList()}
+              className="btn-ghost btn-icon"
+              title="刷新列表"
+              aria-label="刷新列表"
+            >
+              <RefreshCw className="w-4 h-4" />
+            </button>
+          </div>
+          <p className="mb-2 text-xs text-muted-foreground">
+            手动 / 自动备份完成后都会自动上传；下载链接为 1 小时有效的临时签名地址；
+            超过 {config?.keepDays ?? 7} 天的云端备份会在下次备份时自动清理。
+          </p>
+          {cosItems.length === 0 ? (
+            <p className="py-8 text-center text-sm text-muted-foreground">COS 上还没有备份包</p>
+          ) : (
+            <ul className="divide-y divide-border">
+              {cosItems.map((item) => (
+                <li key={item.key} className="flex items-center gap-3 py-3">
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-mono text-sm text-foreground">{item.name}</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      {item.lastModified ? new Date(item.lastModified).toLocaleString() : '—'} ·{' '}
+                      {formatBytes(item.sizeBytes)}
+                    </p>
+                  </div>
+                  <a
+                    href={`/api/admin/backup?action=cos-download&name=${encodeURIComponent(item.name)}`}
+                    className="btn-ghost btn-icon shrink-0"
+                    title="下载"
+                    aria-label="下载"
+                  >
+                    <Download className="w-4 h-4" />
+                  </a>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
 
       {/* 恢复 */}
       <section className="card rounded-2xl border border-border bg-background-secondary p-5">

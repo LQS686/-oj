@@ -3,6 +3,7 @@
  * 勿从此文件 import prisma / cache / redis。
  */
 import { isBuiltinAvatar } from './avatar-config'
+import { isCosAvatarUrl } from '@/lib/storage/cos-url'
 
 /**
  * 读取路径二次校验：仅放行「已上传头像」与「内置头像」，其余对外置空，
@@ -11,6 +12,7 @@ import { isBuiltinAvatar } from './avatar-config'
 export function sanitizeAvatarUrl(avatar: string | null | undefined): string | null {
   if (!avatar) return null
   if (avatar.startsWith('/uploads/avatars/')) return avatar
+  if (isCosAvatarUrl(avatar)) return avatar
   if (isBuiltinAvatar(avatar)) return avatar
   return null
 }

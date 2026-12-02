@@ -18,6 +18,7 @@ import { getBackupConfig } from '@/lib/backup/config'
 import { runBackup } from '@/lib/backup/create'
 import { createJob, getJob, hasRunningJob } from '@/lib/backup/jobs'
 import { readBackupMeta } from '@/lib/backup/create'
+import { COS_BACKUP_KEY_PREFIX } from '@/lib/storage/cos-url'
 import { logger } from '@/lib/logger'
 
 const SAFE_NAME = /^[A-Za-z0-9_-]+\.dsoj\.gz$/
@@ -88,7 +89,39 @@ export const GET = withApi.systemAdmin(async (req) => {
   }
 
   if (action === 'config') {
-    return ok(getBackupConfig())
+    const { getAutoBackupStatus } = await import('@/lib/backup/scheduler')
+    return ok({ ...getBackupConfig(), auto: getAutoBackupStatus() })
+  }
+
+  // COS 上的历史备份（自动备份上传的私有对象）
+  if (action === 'cos-list') {
+    const { isCosConfigured, listCosObjects } = await import('@/lib/storage/cos')
+    if (!isCosConfigured()) return ok({ enabled: false, items: [] })
+    const prefix = `${COS_BACKUP_KEY_PREFIX}/`
+    const objects = await listCosObjects(prefix)
+    const items = objects
+      .map((obj) => ({
+        key: obj.key,
+        name: obj.key.slice(prefix.length),
+        sizeBytes: obj.sizeBytes,
+        lastModified: obj.lastModified,
+      }))
+      // 仅暴露备份包，避免桶内其他对象被列出
+      .filter((item) => SAFE_NAME.test(item.name))
+    return ok({ enabled: true, items })
+  }
+
+  // 生成 COS 私有对象的临时签名地址，302 跳转下载
+  if (action === 'cos-download') {
+    const name = searchParams.get('name') || ''
+    if (!SAFE_NAME.test(name)) throw400('FILE_NOT_FOUND', '备份包不存在')
+    const { isCosConfigured, getCosSignedUrl } = await import('@/lib/storage/cos')
+    if (!isCosConfigured()) throw400('COS_NOT_CONFIGURED', '未配置对象存储')
+    const url = await getCosSignedUrl(`${COS_BACKUP_KEY_PREFIX}/${name}`)
+    return new Response(null, {
+      status: 302,
+      headers: { Location: url, 'Cache-Control': 'no-store' },
+    })
   }
 
   if (action === 'download') {

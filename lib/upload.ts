@@ -5,6 +5,8 @@ import { writeFile, readFile, unlink, mkdir, readdir, stat } from 'fs/promises'
 import { existsSync, createWriteStream } from 'fs'
 import { logger } from '@/lib/logger'
 import { ApiError } from '@/lib/api/errors'
+import { isCosConfigured, uploadToCos, deleteCosObjects, parseCosObjectKey } from '@/lib/storage/cos'
+import { COS_AVATAR_KEY_PREFIX } from '@/lib/storage/cos-url'
 
 const UPLOAD_DIR = join(process.cwd(), 'public', 'uploads', 'avatars')
 const TEMP_DIR = join(process.cwd(), 'temp', 'uploads')
@@ -96,6 +98,7 @@ export async function processAvatar(
 
   const timestamp = Date.now()
   const filename = `${userId}_${timestamp}.webp`
+  const thumbFilename = `${userId}_${timestamp}_thumb.webp`
   const filepath = join(UPLOAD_DIR, filename)
 
   const sharpOpts = {
@@ -104,17 +107,23 @@ export async function processAvatar(
     animated: false,
   }
 
-  // Process image: resize to 400x400, convert to webp, quality 80
-  let processedInfo
+  // 主图 400x400 + 缩略图 100x100，先转成 Buffer：本地落盘与 COS 上传共用同一份处理结果
+  let mainBuffer: Buffer
+  let thumbBuffer: Buffer
   try {
-    processedInfo = await sharp(buffer, sharpOpts)
+    mainBuffer = await sharp(buffer, sharpOpts)
       .rotate()
       .resize(400, 400, {
         fit: 'cover',
         position: 'center',
       })
       .webp({ quality: 80 })
-      .toFile(filepath)
+      .toBuffer()
+    thumbBuffer = await sharp(buffer, sharpOpts)
+      .rotate()
+      .resize(100, 100, { fit: 'cover' })
+      .webp({ quality: 70 })
+      .toBuffer()
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err)
     throw new ApiError(
@@ -124,19 +133,35 @@ export async function processAvatar(
     )
   }
 
-  // Generate thumbnail (100x100)
-  const thumbFilename = `${userId}_${timestamp}_thumb.webp`
-  await sharp(buffer, sharpOpts)
-    .rotate()
-    .resize(100, 100, { fit: 'cover' })
-    .webp({ quality: 70 })
-    .toFile(join(UPLOAD_DIR, thumbFilename))
+  // 已配置 COS：上传主图 + 缩略图，URL 指向对象存储
+  if (isCosConfigured()) {
+    const key = `${COS_AVATAR_KEY_PREFIX}/${filename}`
+    const thumbKey = `${COS_AVATAR_KEY_PREFIX}/${thumbFilename}`
+    const url = await uploadToCos(key, mainBuffer, 'image/webp')
+    try {
+      await uploadToCos(thumbKey, thumbBuffer, 'image/webp')
+    } catch (err) {
+      // 缩略图失败时清理已上传的主图，避免桶内残留孤儿对象
+      await deleteCosObjects([key])
+      throw err
+    }
+    return {
+      filename,
+      path: key,
+      url,
+      size: mainBuffer.length,
+    }
+  }
+
+  // 未配置 COS：回退本地磁盘（public/uploads/avatars）
+  await writeFile(filepath, mainBuffer)
+  await writeFile(join(UPLOAD_DIR, thumbFilename), thumbBuffer)
 
   return {
     filename,
     path: filepath,
     url: `/uploads/avatars/${filename}`,
-    size: processedInfo.size,
+    size: mainBuffer.length,
   }
 }
 
@@ -252,17 +277,39 @@ export async function cleanOldTempFiles() {
   }
 }
 
+/** 在扩展名前插入 `_thumb`（与 processAvatar 中缩略图命名一致） */
+function withThumbSuffix(filename: string): string {
+  const ext = extname(filename)
+  const baseName = ext ? filename.slice(0, -ext.length) : filename
+  return `${baseName}_thumb${ext}`
+}
+
 /**
  * 根据头像 URL 删除已上传的头像文件（主图 + 缩略图）。
  *
- * URL 形如 `/uploads/avatars/6a56e5cbd3a1c74a64086490_1784194471277.webp`，
- * 缩略图命名规则见 processAvatar：在扩展名前插入 `_thumb`。
+ * 支持两种来源：
+ *   - COS 对象 URL（`${COS_PUBLIC_BASE_URL}/uploads/avatars/xxx.webp`）
+ *   - 本地路径（`/uploads/avatars/xxx.webp`）
  *
- * 安全：仅处理 `/uploads/avatars/` 前缀的 URL，防止传入任意路径删除文件；
+ * 安全：COS 仅删除头像前缀下的对象，本地仅处理 `/uploads/avatars/` 前缀；
  * 文件不存在时静默忽略（已经是干净状态）。
  */
 export async function deleteAvatarFilesByUrl(avatarUrl: string): Promise<void> {
-  if (!avatarUrl || !avatarUrl.startsWith('/uploads/avatars/')) return
+  if (!avatarUrl) return
+
+  // COS 对象：反解 key 后删除主图 + 缩略图
+  const cosKey = parseCosObjectKey(avatarUrl)
+  if (cosKey) {
+    if (!cosKey.startsWith(`${COS_AVATAR_KEY_PREFIX}/`)) return
+    const parts = cosKey.split('/')
+    const filename = parts.pop() || ''
+    if (!filename) return
+    parts.push(withThumbSuffix(filename))
+    await deleteCosObjects([cosKey, parts.join('/')])
+    return
+  }
+
+  if (!avatarUrl.startsWith('/uploads/avatars/')) return
 
   const filename = basename(avatarUrl)
   if (!filename) return
@@ -270,10 +317,7 @@ export async function deleteAvatarFilesByUrl(avatarUrl: string): Promise<void> {
   // 主图
   const mainPath = join(UPLOAD_DIR, filename)
   // 缩略图：在扩展名前插入 _thumb（与 processAvatar 中 thumbFilename 命名一致）
-  const ext = extname(filename)
-  const baseName = ext ? filename.slice(0, -ext.length) : filename
-  const thumbFilename = `${baseName}_thumb${ext}`
-  const thumbPath = join(UPLOAD_DIR, thumbFilename)
+  const thumbPath = join(UPLOAD_DIR, withThumbSuffix(filename))
 
   await Promise.all([unlink(mainPath).catch(() => {}), unlink(thumbPath).catch(() => {})])
 }

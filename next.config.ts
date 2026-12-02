@@ -22,6 +22,25 @@ const nextConfig: NextConfig = {
   },
 
   async headers() {
+    // 头像等上传资源可能托管在腾讯云 COS，需把其来源加入 img-src 白名单，
+    // 否则浏览器会按 CSP 拦截图片（表现为头像空白）。
+    const cosImageOrigin = (() => {
+      const explicit = (
+        process.env.COS_PUBLIC_BASE_URL ||
+        process.env.NEXT_PUBLIC_COS_PUBLIC_BASE_URL ||
+        ''
+      ).trim()
+      if (explicit) {
+        try {
+          return new URL(explicit).origin
+        } catch {
+          return ''
+        }
+      }
+      const bucket = (process.env.COS_BUCKET || '').trim()
+      const region = (process.env.COS_REGION || '').trim()
+      return bucket && region ? `https://${bucket}.cos.${region}.myqcloud.com` : ''
+    })()
     // 开发模式：React/Turbopack dev 的调试特性（如 devtools callstack 重建、
     // HMR）依赖 eval()，必须放行 'unsafe-eval'，否则控制台报
     // "eval() is not supported in this environment"。
@@ -38,6 +57,7 @@ const nextConfig: NextConfig = {
       // img-src 白名单：允许常见 OJ 题库图床（洛谷/Codeforces/AtCoder/Hydro/牛客等）加载题目图片
       // 题面常含跨域图片资源，白名单需覆盖主流图床域名，否则 CSP 会静默拦截图片加载
       "img-src 'self' data: blob: http://localhost:* " +
+        (cosImageOrigin ? `${cosImageOrigin} ` : '') + // COS 上传资源（头像）
         'https://*.googleusercontent.com ' + // Google 头像
         'https://cdn.luogu.com.cn https://*.cdn.luogu.com.cn ' + // 洛谷图床
         'https://codeforces.com https://*.codeforces.com ' + // Codeforces
