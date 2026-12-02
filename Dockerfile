@@ -56,11 +56,11 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     fi; \
     cp "$src" /tmp/apt-sources.orig; \
     installed=0; \
-    for mirror in "$APT_MIRROR" mirrors.tencentyun.com mirrors.cloud.tencent.com deb.debian.org; do \
+    for mirror in "$APT_MIRROR" mirrors.tencentyun.com mirrors.aliyun.com mirrors.cloud.tencent.com deb.debian.org; do \
       cp /tmp/apt-sources.orig "$src"; \
       sed -i "s|deb.debian.org|$mirror|g; s|security.debian.org|$mirror|g" "$src"; \
       echo "==> apt mirror: $mirror"; \
-      if apt-get update -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+      if apt-get update -o Acquire::Retries=1 -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 \
          && apt-get install -y --no-install-recommends python3 make g++; then \
         installed=1; \
         break; \
@@ -126,11 +126,11 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     fi; \
     cp "$src" /tmp/apt-sources.orig; \
     installed=0; \
-    for mirror in "$APT_MIRROR" mirrors.tencentyun.com mirrors.cloud.tencent.com deb.debian.org; do \
+    for mirror in "$APT_MIRROR" mirrors.tencentyun.com mirrors.aliyun.com mirrors.cloud.tencent.com deb.debian.org; do \
       cp /tmp/apt-sources.orig "$src"; \
       sed -i "s|deb.debian.org|$mirror|g; s|security.debian.org|$mirror|g" "$src"; \
       echo "==> apt mirror: $mirror"; \
-      if apt-get update -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+      if apt-get update -o Acquire::Retries=1 -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 \
          && apt-get install -y --no-install-recommends \
               bash coreutils python3 make g++ gcc libasan8 libubsan1 xz-utils wget curl ca-certificates; then \
         installed=1; \

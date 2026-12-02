@@ -397,10 +397,11 @@ DOCKERCONF
   fi
 }
 
-# 给 Docker 守护进程补充 DNS（仅当 /etc/resolv.conf 只有回环地址时）。
-# 背景：systemd-resolved 常把 resolv.conf 指向 127.0.0.53，Docker 会把回环 DNS
-# 从容器中剔除并回退到 8.8.8.8（国内常不可达），表现为构建日志里
-# apt/npm「Temporary failure resolving ...」。显式配置 dns 后构建容器可直接解析。
+# 给 Docker 守护进程补充公共 DNS。
+# 背景：若 daemon.json 未配置 dns，容器会沿用宿主机 DNS；systemd-resolved 的
+# 127.0.0.53 会被剔除并回退到 8.8.8.8（国内常不可达），表现为构建日志里
+# apt/npm「Temporary failure resolving ...」。显式配置国内公共 DNS 更稳定；
+# 已有非回环 dns 配置时保持不变。
 ensure_docker_dns() {
   if [[ "$SKIP_MIRROR" -eq 1 ]]; then
     return 0
@@ -418,22 +419,6 @@ import json, os, sys, tempfile
 
 path = sys.argv[1]
 
-nameservers = []
-try:
-    with open("/etc/resolv.conf", "r", encoding="utf-8") as f:
-        for line in f:
-            parts = line.split()
-            if len(parts) >= 2 and parts[0] == "nameserver":
-                nameservers.append(parts[1])
-except Exception:
-    pass
-
-# 有非回环 DNS（如腾讯云 VPC DNS）时 Docker 可直接使用，无需改动
-usable = [ns for ns in nameservers if not ns.startswith("127.") and ns != "::1"]
-if usable:
-    print("UNCHANGED")
-    sys.exit(0)
-
 data = {}
 if os.path.exists(path):
     try:
@@ -444,9 +429,13 @@ if os.path.exists(path):
     if not isinstance(data, dict):
         sys.exit(2)
 
-if data.get("dns"):
-    print("UNCHANGED")
-    sys.exit(0)
+# 已有可用的非回环 DNS 时保持用户配置不变
+existing = data.get("dns")
+if isinstance(existing, list):
+    usable = [d for d in existing if isinstance(d, str) and not d.startswith("127.") and d != "::1"]
+    if usable:
+        print("UNCHANGED")
+        sys.exit(0)
 
 data["dns"] = ["223.5.5.5", "119.29.29.29"]
 
@@ -474,7 +463,7 @@ PY
 
   case "$result" in
     MERGED)
-      info "宿主机 DNS 仅含回环地址，已为 Docker 补充公共 DNS（223.5.5.5 / 119.29.29.29）"
+      info "已为 Docker 补充公共 DNS（223.5.5.5 / 119.29.29.29）"
       if systemctl restart docker; then
         for _ in $(seq 1 30); do
           docker info &>/dev/null && break
@@ -537,6 +526,34 @@ ensure_build_network() {
   echo "    sudo sh -c 'printf \"nameserver 223.5.5.5\\nnameserver 119.29.29.29\\n\" > /etc/resolv.conf'"
   echo "  或给 Docker 配置 DNS：/etc/docker/daemon.json 增加 \"dns\": [\"223.5.5.5\", \"119.29.29.29\"] 后重启 docker"
   exit 1
+}
+
+# 构建容器能否解析软件源域名。
+# 基础镜像尚未拉取时不做判断（返回可用），交给后续构建与兜底处理。
+container_dns_ok() {
+  local image="node:24-trixie-slim"
+  docker image inspect "$image" >/dev/null 2>&1 || return 0
+  docker run --rm --entrypoint getent "$image" hosts mirrors.aliyun.com >/dev/null 2>&1
+}
+
+# compose build 失败后的兜底：用 buildx + 宿主机网络直接构建。
+# 适用于 Docker 容器 DNS 异常、无法访问 apt/npm 源的机器。
+# --allow=network.host 显式授权，避免 BuildKit 的「requesting privileges」交互失败。
+# 构建参数与 docker-compose.yml 保持一致，产物 tag 仍为 oj-platform:app。
+build_app_with_host_network() {
+  command -v docker >/dev/null 2>&1 || return 1
+  docker buildx version >/dev/null 2>&1 || return 1
+
+  docker buildx build \
+    --allow=network.host \
+    --network=host \
+    --build-arg "NEXT_PUBLIC_API_URL=${FRONTEND_URL}" \
+    --build-arg "NEXT_PUBLIC_BASE_URL=${FRONTEND_URL}" \
+    --build-arg "NODE_MAX_OLD_SPACE_MB=${NODE_MAX_OLD_SPACE_MB}" \
+    --build-arg "SKIP_TYPE_CHECK=${SKIP_TYPE_CHECK}" \
+    --build-arg "APT_MIRROR=${APT_MIRROR:-mirrors.aliyun.com}" \
+    -t oj-platform:app \
+    --load .
 }
 
 env_get() {
@@ -1041,7 +1058,25 @@ if [[ "$NO_BUILD" -eq 1 ]]; then
 else
   step "构建应用镜像（首次约 5-10 分钟；BuildKit 缓存可大幅加速后续构建）"
   echo "  宿主内存 $((RAM_MB / 1024))GB | Node 堆上限 ${NODE_HEAP_MB}MB | ${BUILD_NOTE}"
-  if ! compose build app; then
+
+  BUILD_OK=0
+  if container_dns_ok; then
+    if compose build app; then
+      BUILD_OK=1
+    fi
+  else
+    warn "检测到构建容器 DNS 解析异常，跳过常规构建，直接使用宿主机网络"
+  fi
+
+  if [[ "$BUILD_OK" -ne 1 ]]; then
+    warn "尝试使用宿主机网络重建（可绕过容器 DNS / apt 源问题）..."
+    if build_app_with_host_network; then
+      BUILD_OK=1
+      info "宿主机网络构建成功"
+    fi
+  fi
+
+  if [[ "$BUILD_OK" -ne 1 ]]; then
     err "应用镜像构建失败"
     echo "  常见原因: 磁盘不足 / 镜像源超时 / 网络中断 / 内存不足被 OOM killer 杀掉"
     echo "  apt 阶段报 Temporary failure resolving: 先在宿主机执行 getent hosts mirrors.aliyun.com 检查 DNS"
