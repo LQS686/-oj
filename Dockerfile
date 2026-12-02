@@ -41,18 +41,35 @@ ENV NODE_OPTIONS=--max-old-space-size=${NODE_MAX_OLD_SPACE_MB}
 ENV SKIP_TYPE_CHECK=${SKIP_TYPE_CHECK}
 ENV NEXT_TELEMETRY_DISABLED=1
 
-# 使用阿里云 debian 镜像源（比默认 deb.debian.org 快）
+# Debian 软件源：默认阿里云，失败时自动回退腾讯云 / 官方源。
+# 避免单一镜像源抖动或容器 DNS 异常时，整个构建卡在 apt 数分钟后失败。
+# 可通过 docker compose build arg 覆盖：APT_MIRROR=mirrors.tencentyun.com
 # BuildKit 缓存 /var/cache/apt，下次 build 时直接复用已下载的 .deb 包
+ARG APT_MIRROR=mirrors.aliyun.com
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
-    sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources \
-    || sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list \
-    || true; \
-    apt-get update && apt-get install -y --no-install-recommends \
-    python3 \
-    make \
-    g++ \
-    && rm -rf /var/lib/apt/lists/*
+    set -eu; \
+    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      src=/etc/apt/sources.list.d/debian.sources; \
+    else \
+      src=/etc/apt/sources.list; \
+    fi; \
+    cp "$src" /tmp/apt-sources.orig; \
+    installed=0; \
+    for mirror in "$APT_MIRROR" mirrors.tencentyun.com mirrors.cloud.tencent.com deb.debian.org; do \
+      cp /tmp/apt-sources.orig "$src"; \
+      sed -i "s|deb.debian.org|$mirror|g; s|security.debian.org|$mirror|g" "$src"; \
+      echo "==> apt mirror: $mirror"; \
+      if apt-get update -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+         && apt-get install -y --no-install-recommends python3 make g++; then \
+        installed=1; \
+        break; \
+      fi; \
+      echo "!!! apt 镜像源 $mirror 不可用，尝试下一个"; \
+    done; \
+    rm -f /tmp/apt-sources.orig; \
+    rm -rf /var/lib/apt/lists/*; \
+    [ "$installed" -eq 1 ] || { echo "所有 apt 镜像源均不可用，请检查构建网络 / DNS" >&2; exit 1; }
 # python3 / make / g++：node-gyp 通用编译工具链（sharp 等纯 JS native addon 仍可能需要）
 # 不再需要 liblzma-dev：题包 tar.xz 压缩/解压改用系统 xz 命令（见 runner 阶段 xz-utils）
 
@@ -94,29 +111,36 @@ FROM ${NODE_IMAGE} AS runner
 
 WORKDIR /app
 
-# 使用阿里云 debian 镜像源 + BuildKit 缓存
+# Debian 软件源：与 builder 阶段相同的多源回退策略
 # 注意：apt install 是构建中最慢的步骤（g++ 等大包 ~200MB+），缓存后下次 build 秒级完成
 # debian-slim 自带 glibc，选手代码在 glibc 下编译运行，与本地开发环境一致
 # glibc 版的 libasan / libubsan 可用（apt install libasan8 libubsan1），但默认仍关闭以节省空间
+ARG APT_MIRROR=mirrors.aliyun.com
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
-    sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources \
-    || sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list \
-    || true; \
-    apt-get update && apt-get install -y --no-install-recommends \
-    bash \
-    coreutils \
-    python3 \
-    make \
-    g++ \
-    gcc \
-    libasan8 \
-    libubsan1 \
-    xz-utils \
-    wget \
-    curl \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    set -eu; \
+    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      src=/etc/apt/sources.list.d/debian.sources; \
+    else \
+      src=/etc/apt/sources.list; \
+    fi; \
+    cp "$src" /tmp/apt-sources.orig; \
+    installed=0; \
+    for mirror in "$APT_MIRROR" mirrors.tencentyun.com mirrors.cloud.tencent.com deb.debian.org; do \
+      cp /tmp/apt-sources.orig "$src"; \
+      sed -i "s|deb.debian.org|$mirror|g; s|security.debian.org|$mirror|g" "$src"; \
+      echo "==> apt mirror: $mirror"; \
+      if apt-get update -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+         && apt-get install -y --no-install-recommends \
+              bash coreutils python3 make g++ gcc libasan8 libubsan1 xz-utils wget curl ca-certificates; then \
+        installed=1; \
+        break; \
+      fi; \
+      echo "!!! apt 镜像源 $mirror 不可用，尝试下一个"; \
+    done; \
+    rm -f /tmp/apt-sources.orig; \
+    rm -rf /var/lib/apt/lists/*; \
+    [ "$installed" -eq 1 ] || { echo "所有 apt 镜像源均不可用，请检查构建网络 / DNS" >&2; exit 1; }
 # xz-utils：题包 tar.xz 压缩/解压（spawn('xz') 调用，替代 lzma-native native binding）
 # libasan8 / libubsan1：可选 ASan/UBSan 评测用，默认关闭
 

@@ -3,12 +3,17 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      # 构建期使用宿主机网络：避免 Docker 内置 DNS（systemd-resolved 的 127.0.0.53）
+      # 导致 apt/npm 在构建容器内解析域名失败（Temporary failure resolving ...）。
+      network: host
       args:
         # NEXT_PUBLIC_* 在构建时被硬编码到客户端 JS 中，必须通过 ARG 传递
         # 修改 FRONTEND_URL 后必须重新 build 镜像才能生效（docker compose build --no-cache app）
         # JWT_SECRET 禁止作为 build arg：真实密钥不得进入镜像层，仅运行时 environment 注入
         NEXT_PUBLIC_API_URL: ${FRONTEND_URL:-https://dsoj.run}
         NEXT_PUBLIC_BASE_URL: ${FRONTEND_URL:-https://dsoj.run}
+        # Debian apt 镜像源（默认 aliyun；Dockerfile 内还会自动回退腾讯云/官方源）
+        APT_MIRROR: ${APT_MIRROR:-mirrors.aliyun.com}
         # 构建期内存保护（见 Dockerfile 注释）：
         # bt-deploy.sh 会按宿主内存自动 export 这两个变量；手动 docker compose build 时用默认值。
         # 注意：docker build 不受下方 mem_limit 约束，低配机器必须限制堆并考虑跳过类型检查。

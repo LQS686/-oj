@@ -394,6 +394,49 @@ DOCKERCONF
   fi
 }
 
+# 宿主机能否解析常用软件源域名（任意一个成功即认为 DNS 可用）
+has_dns_resolution() {
+  local host
+  for host in mirrors.aliyun.com mirrors.cloud.tencent.com deb.debian.org registry.npmmirror.com; do
+    if getent hosts "$host" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# 构建网络预检。
+# Docker 构建容器默认使用 Docker 内置 DNS，systemd-resolved 环境
+# （/etc/resolv.conf → 127.0.0.53）下常见「Temporary failure resolving」，
+# apt 会反复重试数分钟后才失败。docker-compose.yml 已设置 build.network: host，
+# 让构建复用宿主机网络/DNS；这里在构建前检查并临时补齐宿主机 DNS。
+ensure_build_network() {
+  if has_dns_resolution; then
+    info "构建网络预检通过（宿主机 DNS 正常）"
+    return 0
+  fi
+
+  warn "宿主机 DNS 解析失败，apt / npm 构建会在长时间等待后失败；尝试临时补充公共 DNS..."
+  if [[ -w /etc/resolv.conf ]] && ! grep -qE '^[[:space:]]*nameserver[[:space:]]+223\.5\.5\.5' /etc/resolv.conf 2>/dev/null; then
+    {
+      printf '\n# 由 bt-deploy.sh 临时补充（系统若自动生成 resolv.conf，重启后可能被覆盖）\n'
+      printf 'nameserver 223.5.5.5\nnameserver 119.29.29.29\n'
+    } >> /etc/resolv.conf 2>/dev/null || true
+    sleep 1
+  fi
+
+  if has_dns_resolution; then
+    info "已补充公共 DNS（223.5.5.5 / 119.29.29.29），构建继续"
+    return 0
+  fi
+
+  err "DNS 仍不可用，已中止构建（避免 apt 卡数分钟后才报错）"
+  echo "  请手动修复 DNS 后重跑，例如："
+  echo "    sudo sh -c 'printf \"nameserver 223.5.5.5\\nnameserver 119.29.29.29\\n\" > /etc/resolv.conf'"
+  echo "  或给 Docker 配置 DNS：/etc/docker/daemon.json 增加 \"dns\": [\"223.5.5.5\", \"119.29.29.29\"] 后重启 docker"
+  exit 1
+}
+
 env_get() {
   local key="$1"
   [[ -f .env ]] || return 1
@@ -871,6 +914,11 @@ NODE_HEAP_MB=$((RAM_MB - 1536))
 (( NODE_HEAP_MB > 8192 )) && NODE_HEAP_MB=8192
 export NODE_MAX_OLD_SPACE_MB="$NODE_HEAP_MB"
 
+# 构建前先做 DNS 预检（--no-build 仅重启时跳过，避免无谓中断）
+if [[ "$NO_BUILD" -eq 0 ]]; then
+  ensure_build_network
+fi
+
 step "拉取基础镜像"
 if ! compose pull mongo redis; then
   warn "基础镜像拉取失败，将尝试使用本地已有镜像继续"
@@ -884,6 +932,8 @@ else
   if ! compose build app; then
     err "应用镜像构建失败"
     echo "  常见原因: 磁盘不足 / 镜像源超时 / 网络中断 / 内存不足被 OOM killer 杀掉"
+    echo "  apt 阶段报 Temporary failure resolving: 先在宿主机执行 getent hosts mirrors.aliyun.com 检查 DNS"
+    echo "  apt 镜像已内置多源回退，仍失败可重跑并指定: APT_MIRROR=mirrors.tencentyun.com sudo -E bash scripts/bt-deploy.sh"
     echo "  排查 OOM: dmesg -T | grep -i -E 'oom|killed process' | tail"
     echo "  清理磁盘: docker image prune -f && df -h"
     echo "  低配机器建议后台构建（避免终端断连/无法中断）:"
