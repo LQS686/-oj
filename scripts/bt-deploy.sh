@@ -287,8 +287,10 @@ try:
         mirrors = []
     if not isinstance(mirrors, list):
         sys.exit(2)
-    # 国内镜像源多源 fallback：1panel.live 实测最稳（2026-08），其余保留作为备选
-    wanted = ["https://docker.1panel.live", "https://docker.1ms.run", "https://docker.xuanyuan.me", "https://docker.m.daocloud.io"]
+    # 国内镜像源多源 fallback：
+    # mirror.ccs.tencentyun.com 为腾讯云内网加速（仅腾讯云 CVM 可用，优先）；
+    # 1panel.live 实测最稳（2026-08），其余保留作为备选
+    wanted = ["https://mirror.ccs.tencentyun.com", "https://docker.1panel.live", "https://docker.1ms.run", "https://docker.xuanyuan.me", "https://docker.m.daocloud.io"]
     changed = False
     for m in wanted:
         if m not in mirrors:
@@ -365,6 +367,7 @@ PY
     cat > "$conf" <<'DOCKERCONF'
 {
   "registry-mirrors": [
+    "https://mirror.ccs.tencentyun.com",
     "https://docker.1panel.live",
     "https://docker.1ms.run",
     "https://docker.xuanyuan.me",
@@ -394,10 +397,16 @@ DOCKERCONF
   fi
 }
 
+# 是否腾讯云 CVM：metadata 服务仅在腾讯云内网可达（2 秒超时，避免拖慢部署）
+is_tencent_cloud() {
+  command -v curl >/dev/null 2>&1 || return 1
+  curl -fsS -m 2 -o /dev/null "http://metadata.tencentyun.com/latest/meta-data/instance-id" 2>/dev/null
+}
+
 # 宿主机能否解析常用软件源域名（任意一个成功即认为 DNS 可用）
 has_dns_resolution() {
   local host
-  for host in mirrors.aliyun.com mirrors.cloud.tencent.com deb.debian.org registry.npmmirror.com; do
+  for host in mirrors.tencentyun.com mirrors.aliyun.com mirrors.cloud.tencent.com deb.debian.org registry.npmmirror.com; do
     if getent hosts "$host" >/dev/null 2>&1; then
       return 0
     fi
@@ -913,6 +922,15 @@ NODE_HEAP_MB=$((RAM_MB - 1536))
 (( NODE_HEAP_MB < 1024 )) && NODE_HEAP_MB=1024
 (( NODE_HEAP_MB > 8192 )) && NODE_HEAP_MB=8192
 export NODE_MAX_OLD_SPACE_MB="$NODE_HEAP_MB"
+
+# 腾讯云 CVM：默认改用内网 apt 源，绕开公网镜像站与 DNS 抖动。
+# .env / 环境变量显式指定 APT_MIRROR 时以用户配置为准。
+if [[ -z "${APT_MIRROR:-}" ]] \
+   && [[ -z "$(env_get APT_MIRROR || true)" ]] \
+   && is_tencent_cloud; then
+  export APT_MIRROR=mirrors.tencentyun.com
+  info "检测到腾讯云服务器：构建使用内网 apt 源 ${APT_MIRROR}"
+fi
 
 # 构建前先做 DNS 预检（--no-build 仅重启时跳过，避免无谓中断）
 if [[ "$NO_BUILD" -eq 0 ]]; then
