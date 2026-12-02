@@ -397,6 +397,99 @@ DOCKERCONF
   fi
 }
 
+# 给 Docker 守护进程补充 DNS（仅当 /etc/resolv.conf 只有回环地址时）。
+# 背景：systemd-resolved 常把 resolv.conf 指向 127.0.0.53，Docker 会把回环 DNS
+# 从容器中剔除并回退到 8.8.8.8（国内常不可达），表现为构建日志里
+# apt/npm「Temporary failure resolving ...」。显式配置 dns 后构建容器可直接解析。
+ensure_docker_dns() {
+  if [[ "$SKIP_MIRROR" -eq 1 ]]; then
+    return 0
+  fi
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    return 0
+  fi
+  command -v python3 &>/dev/null || return 0
+
+  local conf="/etc/docker/daemon.json"
+  local result
+  result="$(
+    python3 - "$conf" <<'PY' || echo "PYFAIL"
+import json, os, sys, tempfile
+
+path = sys.argv[1]
+
+nameservers = []
+try:
+    with open("/etc/resolv.conf", "r", encoding="utf-8") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "nameserver":
+                nameservers.append(parts[1])
+except Exception:
+    pass
+
+# 有非回环 DNS（如腾讯云 VPC DNS）时 Docker 可直接使用，无需改动
+usable = [ns for ns in nameservers if not ns.startswith("127.") and ns != "::1"]
+if usable:
+    print("UNCHANGED")
+    sys.exit(0)
+
+data = {}
+if os.path.exists(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        sys.exit(2)
+    if not isinstance(data, dict):
+        sys.exit(2)
+
+if data.get("dns"):
+    print("UNCHANGED")
+    sys.exit(0)
+
+data["dns"] = ["223.5.5.5", "119.29.29.29"]
+
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".daemon.json.", suffix=".tmp")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except Exception:
+        mode = 0o644
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except Exception:
+        pass
+    raise
+
+print("MERGED")
+PY
+  )"
+
+  case "$result" in
+    MERGED)
+      info "宿主机 DNS 仅含回环地址，已为 Docker 补充公共 DNS（223.5.5.5 / 119.29.29.29）"
+      if systemctl restart docker; then
+        for _ in $(seq 1 30); do
+          docker info &>/dev/null && break
+          sleep 1
+        done
+      else
+        warn "Docker 重启失败，请手动检查 /etc/docker/daemon.json"
+      fi
+      ;;
+    PYFAIL)
+      warn "自动补充 Docker DNS 失败；可手动在 /etc/docker/daemon.json 添加 \"dns\": [\"223.5.5.5\", \"119.29.29.29\"] 后重启 docker"
+      ;;
+  esac
+}
+
 # 是否腾讯云 CVM：metadata 服务仅在腾讯云内网可达（2 秒超时，避免拖慢部署）
 is_tencent_cloud() {
   command -v curl >/dev/null 2>&1 || return 1
@@ -415,10 +508,10 @@ has_dns_resolution() {
 }
 
 # 构建网络预检。
-# Docker 构建容器默认使用 Docker 内置 DNS，systemd-resolved 环境
+# Docker 构建容器默认继承 Docker 守护进程 DNS，systemd-resolved 环境
 # （/etc/resolv.conf → 127.0.0.53）下常见「Temporary failure resolving」，
-# apt 会反复重试数分钟后才失败。docker-compose.yml 已设置 build.network: host，
-# 让构建复用宿主机网络/DNS；这里在构建前检查并临时补齐宿主机 DNS。
+# apt 会反复重试数分钟后才失败。ensure_docker_dns 会为 Docker 补充公共 DNS，
+# 这里在构建前再检查宿主机 DNS，缺失时临时补到 resolv.conf 兜底。
 ensure_build_network() {
   if has_dns_resolution; then
     info "构建网络预检通过（宿主机 DNS 正常）"
@@ -692,6 +785,7 @@ ensure_host_hardening
 # ========================================================
 step "配置 Docker 镜像加速"
 ensure_docker_mirrors
+ensure_docker_dns
 
 cd "$PROJECT_DIR"
 

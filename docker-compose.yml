@@ -3,9 +3,6 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      # 构建期使用宿主机网络：避免 Docker 内置 DNS（systemd-resolved 的 127.0.0.53）
-      # 导致 apt/npm 在构建容器内解析域名失败（Temporary failure resolving ...）。
-      network: host
       args:
         # NEXT_PUBLIC_* 在构建时被硬编码到客户端 JS 中，必须通过 ARG 传递
         # 修改 FRONTEND_URL 后必须重新 build 镜像才能生效（docker compose build --no-cache app）
