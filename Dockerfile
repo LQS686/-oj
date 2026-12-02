@@ -55,12 +55,14 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       src=/etc/apt/sources.list; \
     fi; \
     cp "$src" /tmp/apt-sources.orig; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    printf '%s\n' 'Acquire::ForceIPv4 "true";' 'Acquire::Retries "1";' 'Acquire::http::Timeout "10";' 'Acquire::https::Timeout "10";' > /etc/apt/apt.conf.d/99build-net; \
     installed=0; \
-    for mirror in "$APT_MIRROR" mirrors.tencentyun.com mirrors.aliyun.com mirrors.cloud.tencent.com deb.debian.org; do \
+    for mirror in "$APT_MIRROR" mirrors.aliyun.com deb.debian.org mirrors.tencentyun.com; do \
       cp /tmp/apt-sources.orig "$src"; \
       sed -i "s|deb.debian.org|$mirror|g; s|security.debian.org|$mirror|g" "$src"; \
       echo "==> apt mirror: $mirror"; \
-      if apt-get update -o Acquire::Retries=1 -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 \
+      if apt-get update \
          && apt-get install -y --no-install-recommends python3 make g++; then \
         installed=1; \
         break; \
@@ -125,14 +127,16 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       src=/etc/apt/sources.list; \
     fi; \
     cp "$src" /tmp/apt-sources.orig; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    printf '%s\n' 'Acquire::ForceIPv4 "true";' 'Acquire::Retries "1";' 'Acquire::http::Timeout "10";' 'Acquire::https::Timeout "10";' > /etc/apt/apt.conf.d/99build-net; \
     installed=0; \
-    for mirror in "$APT_MIRROR" mirrors.tencentyun.com mirrors.aliyun.com mirrors.cloud.tencent.com deb.debian.org; do \
+    for mirror in "$APT_MIRROR" mirrors.aliyun.com deb.debian.org mirrors.tencentyun.com; do \
       cp /tmp/apt-sources.orig "$src"; \
       sed -i "s|deb.debian.org|$mirror|g; s|security.debian.org|$mirror|g" "$src"; \
       echo "==> apt mirror: $mirror"; \
-      if apt-get update -o Acquire::Retries=1 -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 \
+      if apt-get update \
          && apt-get install -y --no-install-recommends \
-              bash coreutils python3 make g++ gcc libasan8 libubsan1 xz-utils wget curl ca-certificates; then \
+              bash coreutils python3 make g++ gcc libasan8 libubsan1 wget curl ca-certificates xz-utils; then \
         installed=1; \
         break; \
       fi; \

@@ -498,12 +498,6 @@ PY
   esac
 }
 
-# 是否腾讯云 CVM：metadata 服务仅在腾讯云内网可达（2 秒超时，避免拖慢部署）
-is_tencent_cloud() {
-  command -v curl >/dev/null 2>&1 || return 1
-  curl -fsS -m 2 -o /dev/null "http://metadata.tencentyun.com/latest/meta-data/instance-id" 2>/dev/null
-}
-
 # 宿主机能否解析常用软件源域名（任意一个成功即认为 DNS 可用）
 has_dns_resolution() {
   local host
@@ -1045,15 +1039,6 @@ NODE_HEAP_MB=$((RAM_MB - 1536))
 (( NODE_HEAP_MB > 8192 )) && NODE_HEAP_MB=8192
 export NODE_MAX_OLD_SPACE_MB="$NODE_HEAP_MB"
 
-# 腾讯云 CVM：默认改用内网 apt 源，绕开公网镜像站与 DNS 抖动。
-# .env / 环境变量显式指定 APT_MIRROR 时以用户配置为准。
-if [[ -z "${APT_MIRROR:-}" ]] \
-   && [[ -z "$(env_get APT_MIRROR || true)" ]] \
-   && is_tencent_cloud; then
-  export APT_MIRROR=mirrors.tencentyun.com
-  info "检测到腾讯云服务器：构建使用内网 apt 源 ${APT_MIRROR}"
-fi
-
 # 构建前先做 DNS 预检（--no-build 仅重启时跳过，避免无谓中断）
 if [[ "$NO_BUILD" -eq 0 ]]; then
   ensure_build_network
@@ -1071,14 +1056,13 @@ else
   echo "  宿主内存 $((RAM_MB / 1024))GB | Node 堆上限 ${NODE_HEAP_MB}MB | ${BUILD_NOTE}"
 
   BUILD_OK=0
-  # 腾讯云容器内访问内网镜像（169.254.0.3）与 DNS 可能受限：
-  # 优先用 buildx + 宿主机网络构建，失败再回退常规 compose 构建。
-  info "使用宿主机网络构建（规避容器 DNS / 内网镜像不可达问题）"
-  if build_app_with_host_network; then
+  # 常规 compose 构建（已验证可用）；失败时再用 buildx + 宿主机网络兜底，
+  # 规避部分机器容器 DNS / 内网镜像不可达的问题。
+  if compose build app; then
     BUILD_OK=1
   else
-    warn "宿主机网络构建失败，回退常规 compose 构建..."
-    if compose build app; then
+    warn "常规构建失败，尝试使用宿主机网络构建（规避容器 DNS 问题）..."
+    if build_app_with_host_network; then
       BUILD_OK=1
     fi
   fi
