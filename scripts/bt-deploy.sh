@@ -422,6 +422,18 @@ env_ensure() {
   fi
 }
 
+# 向已有 .env 追加「新版本可选配置」注释块（幂等）。
+# detect 关键字已存在（无论是否被注释）时跳过，避免重复追加；不覆盖任何已有值。
+env_append_optional_block() {
+  local detect="$1"
+  local block="$2"
+  if grep -qF "$detect" .env 2>/dev/null; then
+    return 0
+  fi
+  printf '\n%s\n' "$block" >> .env
+  info "已向 .env 追加新版本可选配置（${detect}），按需填写后重启生效"
+}
+
 rand_secret() {
   openssl rand -base64 48 | tr -d '+/=\n' | head -c 43
 }
@@ -695,6 +707,22 @@ MONGO_APP_PASSWORD=${PASS}
 REDIS_PASSWORD=${PASS}
 APP_HOST_BIND=127.0.0.1
 APP_HOST_PORT=3000
+
+# ===== 可选：腾讯云 COS 对象存储 =====
+# 未配置时头像等上传文件仍存服务器本地 public/uploads
+# 子账号密钥建议只授予该存储桶的数据读写权限；桶权限建议「公有读私有写」
+#COS_SECRET_ID=
+#COS_SECRET_KEY=
+#COS_BUCKET=
+#COS_REGION=
+#COS_PUBLIC_BASE_URL=
+
+# ===== 可选：自动备份 =====
+# 每天定时生成备份包；配置 COS 时同时上传，并清理超过 BACKUP_KEEP_DAYS（默认 7 天）的云端备份
+#BACKUP_AUTO_ENABLED=false
+#BACKUP_AUTO_HOUR=3
+#BACKUP_AUTO_MINUTE=0
+#BACKUP_AUTO_PASSPHRASE=
 EOF
   chmod 600 .env
   info ".env 已生成（FORCE_SECURE_COOKIE=${FORCE_SECURE}）"
@@ -740,6 +768,23 @@ else
   env_ensure MONGO_WIREDTIGER_CACHE_GB 0.5
   env_ensure APP_HOST_BIND 127.0.0.1
   env_ensure APP_HOST_PORT 3000
+
+  # 升级时追加新版本可选配置说明（幂等；不覆盖已有值）
+  env_append_optional_block "COS_SECRET_ID" '# ===== 可选：腾讯云 COS 对象存储（新增） =====
+# 未配置时头像等上传文件仍存服务器本地 public/uploads
+# 子账号密钥建议只授予该存储桶的数据读写权限；桶权限建议「公有读私有写」
+#COS_SECRET_ID=
+#COS_SECRET_KEY=
+#COS_BUCKET=
+#COS_REGION=
+#COS_PUBLIC_BASE_URL='
+
+  env_append_optional_block "BACKUP_AUTO_ENABLED" '# ===== 可选：自动备份（新增） =====
+# 每天定时生成备份包；配置 COS 时同时上传，并清理超过 BACKUP_KEEP_DAYS（默认 7 天）的云端备份
+#BACKUP_AUTO_ENABLED=false
+#BACKUP_AUTO_HOUR=3
+#BACKUP_AUTO_MINUTE=0
+#BACKUP_AUTO_PASSPHRASE='
 
   if [[ -z "$(env_get JWT_SECRET || true)" ]]; then
     env_set JWT_SECRET "$(rand_secret)"
