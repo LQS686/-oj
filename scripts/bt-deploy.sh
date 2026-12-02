@@ -292,6 +292,25 @@ try:
     # 1panel.live 实测最稳（2026-08），其余保留作为备选
     wanted = ["https://mirror.ccs.tencentyun.com", "https://docker.1panel.live", "https://docker.1ms.run", "https://docker.xuanyuan.me", "https://docker.m.daocloud.io"]
     changed = False
+    # 清理手工粘贴/文档复制带入的反引号、引号与空格（`` `https://x` `` 这类值会让 Docker 忽略该镜像源）
+    cleaned = []
+    seen = set()
+    for m in mirrors:
+        if not isinstance(m, str):
+            changed = True
+            continue
+        mm = m.strip().strip('`').strip().strip('"').strip("'").strip()
+        if not mm:
+            changed = True
+            continue
+        if mm != m:
+            changed = True
+        if mm not in seen:
+            cleaned.append(mm)
+            seen.add(mm)
+        else:
+            changed = True
+    mirrors = cleaned
     for m in wanted:
         if m not in mirrors:
             mirrors.append(m)
@@ -528,15 +547,7 @@ ensure_build_network() {
   exit 1
 }
 
-# 构建容器能否解析软件源域名。
-# 基础镜像尚未拉取时不做判断（返回可用），交给后续构建与兜底处理。
-container_dns_ok() {
-  local image="node:24-trixie-slim"
-  docker image inspect "$image" >/dev/null 2>&1 || return 0
-  docker run --rm --entrypoint getent "$image" hosts mirrors.aliyun.com >/dev/null 2>&1
-}
-
-# compose build 失败后的兜底：用 buildx + 宿主机网络直接构建。
+# 用 buildx + 宿主机网络直接构建（默认构建方式）。
 # 适用于 Docker 容器 DNS 异常、无法访问 apt/npm 源的机器。
 # --allow=network.host 显式授权，避免 BuildKit 的「requesting privileges」交互失败。
 # 构建参数与 docker-compose.yml 保持一致，产物 tag 仍为 oj-platform:app。
@@ -1060,19 +1071,15 @@ else
   echo "  宿主内存 $((RAM_MB / 1024))GB | Node 堆上限 ${NODE_HEAP_MB}MB | ${BUILD_NOTE}"
 
   BUILD_OK=0
-  if container_dns_ok; then
+  # 腾讯云容器内访问内网镜像（169.254.0.3）与 DNS 可能受限：
+  # 优先用 buildx + 宿主机网络构建，失败再回退常规 compose 构建。
+  info "使用宿主机网络构建（规避容器 DNS / 内网镜像不可达问题）"
+  if build_app_with_host_network; then
+    BUILD_OK=1
+  else
+    warn "宿主机网络构建失败，回退常规 compose 构建..."
     if compose build app; then
       BUILD_OK=1
-    fi
-  else
-    warn "检测到构建容器 DNS 解析异常，跳过常规构建，直接使用宿主机网络"
-  fi
-
-  if [[ "$BUILD_OK" -ne 1 ]]; then
-    warn "尝试使用宿主机网络重建（可绕过容器 DNS / apt 源问题）..."
-    if build_app_with_host_network; then
-      BUILD_OK=1
-      info "宿主机网络构建成功"
     fi
   fi
 
