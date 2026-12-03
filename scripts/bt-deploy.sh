@@ -549,7 +549,11 @@ build_app_with_host_network() {
   command -v docker >/dev/null 2>&1 || return 1
   docker buildx version >/dev/null 2>&1 || return 1
 
+  local progress="plain"
+  [[ -t 1 ]] && progress="tty"
+
   docker buildx build \
+    --progress "$progress" \
     --allow=network.host \
     --network=host \
     --build-arg "NEXT_PUBLIC_API_URL=${FRONTEND_URL}" \
@@ -1056,9 +1060,16 @@ else
   echo "  宿主内存 $((RAM_MB / 1024))GB | Node 堆上限 ${NODE_HEAP_MB}MB | ${BUILD_NOTE}"
 
   BUILD_OK=0
+  # 交互终端下强制 BuildKit 实时进度（与原版一致）；重定向/后台运行改用 plain，
+  # 避免日志文件里塞满 ANSI 控制字符。
+  BUILD_PROGRESS=(--progress plain)
+  if [[ -t 1 ]]; then
+    BUILD_PROGRESS=(--progress tty)
+  fi
+
   # 常规 compose 构建（已验证可用）；失败时再用 buildx + 宿主机网络兜底，
   # 规避部分机器容器 DNS / 内网镜像不可达的问题。
-  if compose build app; then
+  if compose build "${BUILD_PROGRESS[@]}" app; then
     BUILD_OK=1
   else
     warn "常规构建失败，尝试使用宿主机网络构建（规避容器 DNS 问题）..."
