@@ -41,38 +41,10 @@ ENV NODE_OPTIONS=--max-old-space-size=${NODE_MAX_OLD_SPACE_MB}
 ENV SKIP_TYPE_CHECK=${SKIP_TYPE_CHECK}
 ENV NEXT_TELEMETRY_DISABLED=1
 
-# Debian 软件源：默认阿里云，失败时自动回退腾讯云 / 官方源。
-# 避免单一镜像源抖动或容器 DNS 异常时，整个构建卡在 apt 数分钟后失败。
-# 可通过 docker compose build arg 覆盖：APT_MIRROR=mirrors.tencentyun.com
-# BuildKit 缓存 /var/cache/apt，下次 build 时直接复用已下载的 .deb 包
-ARG APT_MIRROR=mirrors.aliyun.com
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
-    set -eu; \
-    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
-      src=/etc/apt/sources.list.d/debian.sources; \
-    else \
-      src=/etc/apt/sources.list; \
-    fi; \
-    cp "$src" /tmp/apt-sources.orig; \
-    export DEBIAN_FRONTEND=noninteractive; \
-    printf '%s\n' 'Acquire::ForceIPv4 "true";' 'Acquire::Retries "1";' 'Acquire::http::Timeout "10";' 'Acquire::https::Timeout "10";' > /etc/apt/apt.conf.d/99build-net; \
-    installed=0; \
-    for mirror in "$APT_MIRROR" mirrors.aliyun.com deb.debian.org mirrors.tencentyun.com; do \
-      cp /tmp/apt-sources.orig "$src"; \
-      sed -i "s|deb.debian.org|$mirror|g; s|security.debian.org|$mirror|g" "$src"; \
-      echo "==> apt mirror: $mirror"; \
-      if apt-get update \
-         && apt-get install -y --no-install-recommends python3 make g++; then \
-        installed=1; \
-        break; \
-      fi; \
-      echo "!!! apt 镜像源 $mirror 不可用，尝试下一个"; \
-    done; \
-    rm -f /tmp/apt-sources.orig; \
-    rm -rf /var/lib/apt/lists/*; \
-    [ "$installed" -eq 1 ] || { echo "所有 apt 镜像源均不可用，请检查构建网络 / DNS" >&2; exit 1; }
-# python3 / make / g++：node-gyp 通用编译工具链（sharp 等纯 JS native addon 仍可能需要）
+# 构建阶段不安装任何 apt 包：
+#   - npm ci 使用 --ignore-scripts，不会触发 node-gyp 编译
+#   - sharp / prisma 等依赖使用预编译二进制，无需 python3/make/g++
+# 去掉这一步可省掉 ~200MB 下载，并把 apt 安装只保留在 runner 阶段（避免两阶段抢缓存锁）。
 # 不再需要 liblzma-dev：题包 tar.xz 压缩/解压改用系统 xz 命令（见 runner 阶段 xz-utils）
 
 # 安装依赖（使用淘宝镜像）
@@ -113,8 +85,8 @@ FROM ${NODE_IMAGE} AS runner
 
 WORKDIR /app
 
-# Debian 软件源：与 builder 阶段相同的多源回退策略
-# 注意：apt install 是构建中最慢的步骤（g++ 等大包 ~200MB+），缓存后下次 build 秒级完成
+# 评测运行环境需要编译工具链，只在 runner 阶段安装一次（g++ 等大包 ~150MB+）。
+# 该层会随镜像缓存，后续 build 秒级跳过；apt 列表保留在 cache mount 中，重试时无需重新下载索引。
 # debian-slim 自带 glibc，选手代码在 glibc 下编译运行，与本地开发环境一致
 # glibc 版的 libasan / libubsan 可用（apt install libasan8 libubsan1），但默认仍关闭以节省空间
 ARG APT_MIRROR=mirrors.aliyun.com
@@ -130,20 +102,19 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     export DEBIAN_FRONTEND=noninteractive; \
     printf '%s\n' 'Acquire::ForceIPv4 "true";' 'Acquire::Retries "1";' 'Acquire::http::Timeout "10";' 'Acquire::https::Timeout "10";' > /etc/apt/apt.conf.d/99build-net; \
     installed=0; \
-    for mirror in "$APT_MIRROR" mirrors.aliyun.com deb.debian.org mirrors.tencentyun.com; do \
+    for mirror in $(printf '%s\n' "$APT_MIRROR" mirrors.aliyun.com deb.debian.org mirrors.tencentyun.com | awk '!seen[$0]++'); do \
       cp /tmp/apt-sources.orig "$src"; \
       sed -i "s|deb.debian.org|$mirror|g; s|security.debian.org|$mirror|g" "$src"; \
       echo "==> apt mirror: $mirror"; \
       if apt-get update \
          && apt-get install -y --no-install-recommends \
-              bash coreutils python3 make g++ gcc libasan8 libubsan1 wget curl ca-certificates xz-utils; then \
+              bash coreutils python3 g++ gcc libasan8 libubsan1 wget curl ca-certificates xz-utils; then \
         installed=1; \
         break; \
       fi; \
       echo "!!! apt 镜像源 $mirror 不可用，尝试下一个"; \
     done; \
     rm -f /tmp/apt-sources.orig; \
-    rm -rf /var/lib/apt/lists/*; \
     [ "$installed" -eq 1 ] || { echo "所有 apt 镜像源均不可用，请检查构建网络 / DNS" >&2; exit 1; }
 # xz-utils：题包 tar.xz 压缩/解压（spawn('xz') 调用，替代 lzma-native native binding）
 # libasan8 / libubsan1：可选 ASan/UBSan 评测用，默认关闭
