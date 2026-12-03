@@ -93,7 +93,7 @@ export default function SearchBar() {
       }}
       className="w-96 max-w-[calc(100vw-2rem)] p-3"
       trigger={(triggerProps) => (
-        <button {...triggerProps} className="btn-ghost btn btn-icon group" aria-label="搜索">
+        <button {...triggerProps} className="btn-ghost btn btn-icon-lg group" aria-label="搜索">
           <Search className="w-5 h-5" />
         </button>
       )}

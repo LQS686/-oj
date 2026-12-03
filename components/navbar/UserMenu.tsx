@@ -108,7 +108,7 @@ export default function UserMenu() {
         trigger={(triggerProps) => (
           <button
             {...triggerProps}
-            className="flex items-center gap-2.5 p-1.5 rounded-xl hover:bg-primary/10 transition-all duration-200 group"
+            className="flex items-center gap-2.5 p-0.5 rounded-xl hover:bg-primary/10 transition-all duration-200 group"
             aria-label="用户菜单"
           >
             {user.avatar && !avatarError ? (

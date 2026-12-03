@@ -153,17 +153,15 @@ function AdminProblemsPageContent() {
   if (initialLoading) {
     return (
       <AdminPageShell width="list" className="space-y-6">
-        <div className="flex items-center justify-end gap-2">
-          <div className="h-10 w-24 rounded-lg bg-muted animate-pulse" />
-          <div className="h-10 w-24 rounded-lg bg-muted animate-pulse" />
-          <div className="h-10 w-28 rounded-lg bg-muted animate-pulse" />
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="h-5 w-64 rounded bg-muted animate-pulse" />
+          <div className="flex items-center gap-2">
+            <div className="h-8 w-20 rounded-lg bg-muted animate-pulse" />
+            <div className="h-8 w-20 rounded-lg bg-muted animate-pulse" />
+            <div className="h-8 w-24 rounded-lg bg-muted animate-pulse" />
+          </div>
         </div>
-        <div className="h-12 rounded-xl bg-muted/70 animate-pulse" />
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-          {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="h-20 rounded-xl bg-muted/50 animate-pulse" />
-          ))}
-        </div>
+        <div className="h-24 rounded-xl bg-muted/60 animate-pulse" />
         <div className="rounded-xl border border-border overflow-hidden">
           <div className="h-11 bg-muted/60 border-b border-border" />
           {Array.from({ length: 8 }).map((_, i) => (
@@ -196,27 +194,34 @@ function AdminProblemsPageContent() {
   return (
     <>
       <AdminPageShell width="list" className="space-y-6">
-        <div className="flex items-center justify-between gap-4 flex-wrap">
-          <div className="flex items-center gap-2 ml-auto">
+        {/* 概览统计 + 批量操作：合并为一条工具栏，避免按钮与筛选区割裂 */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <ProblemStatsRow
+            totalAll={stats?.totalAll ?? 0}
+            total={total}
+            stats={stats}
+            hasActiveFilters={hasActiveFilters}
+          />
+          <div className="flex items-center gap-2">
             <button
               onClick={() => setShowExportModal(true)}
-              className="btn btn-ghost flex items-center gap-2"
+              className="btn btn-ghost btn-sm flex items-center gap-1.5"
             >
-              <Download className="w-5 h-5" />
+              <Download className="w-4 h-4" />
               批量导出
             </button>
             <button
               onClick={() => setShowImportModal(true)}
-              className="btn btn-ghost flex items-center gap-2"
+              className="btn btn-ghost btn-sm flex items-center gap-1.5"
             >
-              <Upload className="w-5 h-5" />
+              <Upload className="w-4 h-4" />
               批量导入
             </button>
             <button
               onClick={() => router.push('/admin/problems/create')}
-              className="btn btn-primary flex items-center gap-2"
+              className="btn btn-primary btn-sm flex items-center gap-1.5"
             >
-              <Plus className="w-5 h-5" />
+              <Plus className="w-4 h-4" />
               创建题目
             </button>
           </div>
@@ -228,13 +233,6 @@ function AdminProblemsPageContent() {
           onReset={handleReset}
           allTags={allTags}
           allSources={allSources}
-        />
-
-        <ProblemStatsRow
-          totalAll={stats?.totalAll ?? 0}
-          total={total}
-          stats={stats}
-          hasActiveFilters={hasActiveFilters}
         />
 
         <DataTable<Problem>

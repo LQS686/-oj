@@ -560,7 +560,8 @@ pre {
      这些按钮历史上就是裸 <button>，且 .btn 的 overflow:hidden 会裁掉
      按钮内部的 Tooltip / 下拉浮层，所以这里不引入 overflow 与位移。 */
   .btn-icon,
-  .btn-icon-sm {
+  .btn-icon-sm,
+  .btn-icon-lg {
     display: inline-flex;
     align-items: center;
     justify-content: center;

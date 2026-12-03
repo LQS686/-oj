@@ -49,7 +49,7 @@ const Navbar = () => {
             <Link
               href="/help"
               prefetch={false}
-              className={`btn-ghost btn p-3 group ${
+              className={`btn-ghost btn btn-icon-lg group ${
                 pathname === '/help' || pathname?.startsWith('/help/') ? 'text-primary-light' : ''
               }`}
               aria-label="使用帮助"

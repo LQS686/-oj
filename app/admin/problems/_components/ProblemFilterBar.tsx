@@ -54,9 +54,9 @@ function MultiSelectDropdown({
     }
   }
 
-  const removeOption = (opt: string, e: React.MouseEvent) => {
+  const removeOption = (_opt: string, e: React.MouseEvent) => {
     e.stopPropagation()
-    onChange(selected.filter((s) => s !== opt))
+    onChange([])
   }
 
   return (
@@ -69,42 +69,28 @@ function MultiSelectDropdown({
         if (!next) setQuery('')
       }}
       trigger={(triggerProps) => (
-        <>
-          <button
-            {...triggerProps}
-            type="button"
-            className={`flex items-center gap-1.5 btn btn-sm border border-border bg-background hover:bg-muted transition-colors min-w-[8rem] ${
-              selected.length > 0 ? 'border-primary/40 text-primary' : 'text-muted-foreground'
-            }`}
-          >
-            <span className="truncate">
-              {selected.length === 0 ? label : `已选 ${selected.length} 个`}
-            </span>
-            <ChevronDown className="w-4 h-4 shrink-0" />
-          </button>
-
-          {/* 已选 chips（浮层关闭时可见） */}
-          {selected.length > 0 && (
-            <div className="absolute top-full mt-1 left-0 right-0 flex flex-wrap gap-1 z-10">
-              {selected.map((s) => (
-                <span
-                  key={s}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-primary/10 text-primary text-xs"
-                >
-                  <span className="max-w-[80px] truncate">{s}</span>
-                  <button
-                    type="button"
-                    onClick={(e) => removeOption(s, e)}
-                    className="hover:bg-primary/20 rounded p-0.5"
-                    aria-label={`移除 ${s}`}
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </span>
-              ))}
-            </div>
+        <button
+          {...triggerProps}
+          type="button"
+          className={`btn btn-sm flex h-9 min-w-[7.5rem] items-center gap-1.5 border bg-background px-3 transition-colors hover:bg-muted ${
+            selected.length > 0
+              ? 'border-primary/40 text-primary'
+              : 'border-border text-muted-foreground'
+          }`}
+        >
+          <span className="truncate">
+            {selected.length === 0 ? label : `已选 ${selected.length} 个`}
+          </span>
+          {selected.length > 0 ? (
+            <X
+              className="h-3.5 w-3.5 shrink-0"
+              aria-label={`清空${label}`}
+              onClick={(e) => removeOption('', e)}
+            />
+          ) : (
+            <ChevronDown className="h-4 w-4 shrink-0" />
           )}
-        </>
+        </button>
       )}
     >
       <div className="p-2 border-b border-border">
@@ -179,84 +165,20 @@ export function ProblemFilterBar({
 
   return (
     <FilterBar activeCount={activeCount} onReset={onReset}>
-      <div className="flex flex-wrap items-end gap-4 w-full">
-        {/* 1. 关键字搜索 */}
-        <div className="flex-1 min-w-[200px]">
-          <label className="block text-xs font-medium text-muted-foreground mb-1">搜索</label>
-          <div className="relative">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+      <div className="w-full space-y-3">
+        {/* 第一行：关键词、标签、来源、可见性、重置 */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="relative min-w-[220px] flex-1">
+            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <input
               type="text"
               placeholder="搜索题号 / 标题 / 来源..."
               value={filters.searchQuery}
               onChange={(e) => onFiltersChange({ searchQuery: e.target.value })}
-              className="input pl-9 py-2 text-sm w-full"
+              className="input h-9 py-0 pl-9 pr-3 text-sm"
             />
           </div>
-        </div>
 
-        {/* 2. 难度多选 chips */}
-        <div>
-          <label className="block text-xs font-medium text-muted-foreground mb-1">难度</label>
-          <div className="flex flex-wrap gap-1 max-w-md">
-            {DIFFICULTIES.map((d) => {
-              const selected = filters.difficultyFilter.includes(d)
-              return (
-                <button
-                  key={d}
-                  type="button"
-                  onClick={() => toggleDifficulty(d)}
-                  className={`btn btn-sm border transition-colors flex items-center gap-1.5 ${
-                    selected
-                      ? 'border-primary bg-primary/10 text-primary font-medium'
-                      : 'border-border bg-background text-muted-foreground hover:bg-muted'
-                  }`}
-                >
-                  <span
-                    className="w-2 h-2 rounded-full"
-                    style={{ background: `var(--${getDifficultyClass(d)})` }}
-                  />
-                  {d}
-                </button>
-              )
-            })}
-          </div>
-        </div>
-
-        {/* 3. 可见性分段按钮 */}
-        <div>
-          <label className="block text-xs font-medium text-muted-foreground mb-1">可见性</label>
-          <div className="inline-flex border border-border rounded-lg overflow-hidden">
-            {(
-              [
-                { v: 'all', l: '全部' },
-                { v: 'public', l: '公开' },
-                { v: 'private', l: '隐藏' },
-                { v: 'contest', l: '竞赛' },
-              ] as const
-            ).map((opt) => {
-              const selected = filters.visibility === opt.v
-              return (
-                <button
-                  key={opt.v}
-                  type="button"
-                  onClick={() => onFiltersChange({ visibility: opt.v })}
-                  className={`btn btn-sm transition-colors ${
-                    selected
-                      ? 'bg-primary text-primary-foreground'
-                      : 'bg-background text-muted-foreground hover:bg-muted'
-                  }`}
-                >
-                  {opt.l}
-                </button>
-              )
-            })}
-          </div>
-        </div>
-
-        {/* 4. 标签多选下拉 */}
-        <div>
-          <label className="block text-xs font-medium text-muted-foreground mb-1">标签</label>
           <MultiSelectDropdown
             label="全部标签"
             options={allTags}
@@ -264,11 +186,6 @@ export function ProblemFilterBar({
             onChange={(newTags) => onFiltersChange({ tags: newTags })}
             placeholder="搜索标签..."
           />
-        </div>
-
-        {/* 5. 来源多选下拉 */}
-        <div>
-          <label className="block text-xs font-medium text-muted-foreground mb-1">来源</label>
           <MultiSelectDropdown
             label="全部来源"
             options={allSources}
@@ -276,51 +193,109 @@ export function ProblemFilterBar({
             onChange={(newSources) => onFiltersChange({ sources: newSources })}
             placeholder="搜索来源..."
           />
+
+          <div className="flex items-center gap-2">
+            <span className="whitespace-nowrap text-xs text-muted-foreground">可见性</span>
+            <div className="inline-flex h-9 items-center overflow-hidden rounded-lg border border-border">
+              {(
+                [
+                  { v: 'all', l: '全部' },
+                  { v: 'public', l: '公开' },
+                  { v: 'private', l: '隐藏' },
+                  { v: 'contest', l: '竞赛' },
+                ] as const
+              ).map((opt) => {
+                const selected = filters.visibility === opt.v
+                return (
+                  <button
+                    key={opt.v}
+                    type="button"
+                    onClick={() => onFiltersChange({ visibility: opt.v })}
+                    className={`h-full px-3 text-xs transition-colors ${
+                      selected
+                        ? 'bg-primary text-primary-foreground'
+                        : 'bg-background text-muted-foreground hover:bg-muted'
+                    }`}
+                  >
+                    {opt.l}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          {activeCount > 0 && (
+            <button
+              type="button"
+              onClick={onReset}
+              className="btn btn-ghost btn-sm flex h-9 items-center gap-1 text-sm"
+            >
+              <RotateCcw className="h-4 w-4" />
+              重置
+            </button>
+          )}
         </div>
 
-        {/* 6. 数据完整度分段按钮 */}
-        <div>
-          <label className="block text-xs font-medium text-muted-foreground mb-1">数据完整度</label>
-          <div className="inline-flex border border-border rounded-lg overflow-hidden">
-            {(
-              [
-                { v: 'all', l: '全部' },
-                { v: 'hasStd', l: '有标程' },
-                { v: 'noStd', l: '无标程' },
-                { v: 'hasTests', l: '有测试点' },
-                { v: 'noTests', l: '无测试点' },
-              ] as const
-            ).map((opt) => {
-              const selected = filters.completeness === opt.v
-              return (
-                <button
-                  key={opt.v}
-                  type="button"
-                  onClick={() => onFiltersChange({ completeness: opt.v })}
-                  className={`btn btn-sm transition-colors ${
-                    selected
-                      ? 'bg-primary text-primary-foreground'
-                      : 'bg-background text-muted-foreground hover:bg-muted'
-                  }`}
-                >
-                  {opt.l}
-                </button>
-              )
-            })}
+        {/* 第二行：难度 + 数据完整度 */}
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-2 border-t border-border/60 pt-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="shrink-0 text-xs text-muted-foreground">难度</span>
+            <div className="flex flex-wrap gap-1">
+              {DIFFICULTIES.map((d) => {
+                const selected = filters.difficultyFilter.includes(d)
+                return (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => toggleDifficulty(d)}
+                    className={`btn btn-sm flex h-8 items-center gap-1.5 border px-2.5 text-xs transition-colors ${
+                      selected
+                        ? 'border-primary bg-primary/10 font-medium text-primary'
+                        : 'border-border bg-background text-muted-foreground hover:bg-muted'
+                    }`}
+                  >
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ background: `var(--${getDifficultyClass(d)})` }}
+                    />
+                    {d}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          <div className="ml-auto flex items-center gap-2">
+            <span className="whitespace-nowrap text-xs text-muted-foreground">数据完整度</span>
+            <div className="inline-flex h-8 items-center overflow-hidden rounded-lg border border-border">
+              {(
+                [
+                  { v: 'all', l: '全部' },
+                  { v: 'hasStd', l: '有标程' },
+                  { v: 'noStd', l: '无标程' },
+                  { v: 'hasTests', l: '有测试点' },
+                  { v: 'noTests', l: '无测试点' },
+                ] as const
+              ).map((opt) => {
+                const selected = filters.completeness === opt.v
+                return (
+                  <button
+                    key={opt.v}
+                    type="button"
+                    onClick={() => onFiltersChange({ completeness: opt.v })}
+                    className={`h-full px-3 text-xs transition-colors ${
+                      selected
+                        ? 'bg-primary text-primary-foreground'
+                        : 'bg-background text-muted-foreground hover:bg-muted'
+                    }`}
+                  >
+                    {opt.l}
+                  </button>
+                )
+              })}
+            </div>
           </div>
         </div>
-
-        {/* 7. 重置按钮：仅在有任意筛选激活时显示 */}
-        {activeCount > 0 && (
-          <button
-            type="button"
-            onClick={onReset}
-            className="btn btn-ghost btn-sm flex items-center gap-1 text-sm"
-          >
-            <RotateCcw className="w-4 h-4" />
-            重置
-          </button>
-        )}
       </div>
     </FilterBar>
   )
