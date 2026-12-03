@@ -12,6 +12,7 @@
  */
 import { logger } from '@/lib/logger'
 import { ApiError } from '@/lib/api/errors'
+import { getCosRuntimeConfigSync } from '@/lib/settings'
 import { getCosPublicBaseUrl } from './cos-url'
 
 export interface CosConfig {
@@ -85,19 +86,19 @@ export interface CosObjectInfo {
   lastModified: string
 }
 
-function readEnv(name: string): string {
-  const value = process.env[name]
-  return typeof value === 'string' ? value.trim() : ''
-}
-
-/** 读取 COS 配置；任一项缺失时返回 null（视为未启用对象存储） */
+/**
+ * 读取 COS 配置；优先后台「存储与备份」保存的值，缺失时回退环境变量。
+ * 任一项缺失时返回 null（视为未启用对象存储）。
+ */
 export function getCosConfig(): CosConfig | null {
-  const secretId = readEnv('COS_SECRET_ID')
-  const secretKey = readEnv('COS_SECRET_KEY')
-  const bucket = readEnv('COS_BUCKET')
-  const region = readEnv('COS_REGION')
-  if (!secretId || !secretKey || !bucket || !region) return null
-  return { secretId, secretKey, bucket, region }
+  const cfg = getCosRuntimeConfigSync()
+  if (!cfg) return null
+  return {
+    secretId: cfg.secretId,
+    secretKey: cfg.secretKey,
+    bucket: cfg.bucket,
+    region: cfg.region,
+  }
 }
 
 export function isCosConfigured(): boolean {

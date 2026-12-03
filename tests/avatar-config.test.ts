@@ -7,7 +7,6 @@ import { describe, it, expect } from 'vitest'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import {
-  AVATAR_UPLOAD_ENABLED,
   BUILTIN_AVATAR_PREFIX,
   BUILTIN_AVATARS,
   isBuiltinAvatar,
@@ -15,10 +14,6 @@ import {
 import { sanitizeAvatarUrl } from '@/lib/user/avatar-url'
 
 describe('avatar-config 内置头像清单', () => {
-  it('AVATAR_UPLOAD_ENABLED 为布尔值', () => {
-    expect(typeof AVATAR_UPLOAD_ENABLED).toBe('boolean')
-  })
-
   it('清单非空、以 /avatars/ 开头且无重复', () => {
     expect(BUILTIN_AVATARS.length).toBeGreaterThan(0)
     for (const url of BUILTIN_AVATARS) {

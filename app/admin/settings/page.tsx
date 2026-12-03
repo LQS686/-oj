@@ -5,7 +5,17 @@ import { useDeferredEffect } from '@/hooks/useDeferredEffect'
 import { useForbiddenRedirect } from '@/hooks/useForbiddenRedirect'
 import { fetchWithCookie } from '@/lib/api/base'
 import { AdminPageShell } from '@/components/admin'
-import { Save, Mail, Shield, Globe, Send, Cpu, ChevronDown, ChevronUp } from 'lucide-react'
+import {
+  Save,
+  Mail,
+  Shield,
+  Globe,
+  Send,
+  Cpu,
+  ChevronDown,
+  ChevronUp,
+  Cloud,
+} from 'lucide-react'
 import {
   defaultSettings,
   defaultJudgeSettings,
@@ -37,6 +47,11 @@ export default function AdminSettingsPage() {
   const [testResult, setTestResult] = useState<{ type: 'success' | 'error'; msg: string } | null>(
     null
   )
+  const [testingCos, setTestingCos] = useState(false)
+  const [cosTestResult, setCosTestResult] = useState<{
+    type: 'success' | 'error'
+    msg: string
+  } | null>(null)
 
   const updateJudge = <K extends keyof JudgeSettings>(key: K, value: JudgeSettings[K]) => {
     setSettings((prev) => ({
@@ -134,6 +149,24 @@ export default function AdminSettingsPage() {
       setTestResult({ type: 'error', msg: '网络错误' })
     } finally {
       setTestingEmail(false)
+    }
+  }
+
+  const handleTestCos = async () => {
+    setTestingCos(true)
+    setCosTestResult(null)
+    try {
+      const response = await fetchWithCookie('/api/admin/settings/test-cos', { method: 'POST' })
+      const data = await response.json()
+      if (data.success) {
+        setCosTestResult({ type: 'success', msg: data.data?.message || 'COS 连接正常' })
+      } else {
+        setCosTestResult({ type: 'error', msg: data.error || '连接失败' })
+      }
+    } catch {
+      setCosTestResult({ type: 'error', msg: '网络错误' })
+    } finally {
+      setTestingCos(false)
     }
   }
 
@@ -277,6 +310,26 @@ export default function AdminSettingsPage() {
               </label>
             </div>
 
+            <div className="flex items-center justify-between p-4 rounded-lg bg-white/5">
+              <div>
+                <p className="text-foreground font-medium">允许自定义头像上传</p>
+                <p className="text-sm text-muted-foreground">
+                  开启后用户可上传头像；关闭则仅可使用内置头像库
+                </p>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.allowAvatarUpload}
+                  onChange={(e) =>
+                    setSettings({ ...settings, allowAvatarUpload: e.target.checked })
+                  }
+                  className="sr-only peer"
+                />
+                <div className="w-11 h-6 bg-muted peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-primary/50 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary"></div>
+              </label>
+            </div>
+
             <div>
               <label className="block text-label text-muted-foreground mb-2">
                 最大提交代码大小 (KB)
@@ -297,6 +350,244 @@ export default function AdminSettingsPage() {
                 className="input"
               />
               <p className="mt-1.5 text-xs text-muted-foreground">范围 1–512 KB（存库为字节）</p>
+            </div>
+          </div>
+        </div>
+
+        <div className="card p-5 lg:col-span-2">
+          <div className="flex items-center gap-3 mb-2">
+            <div className="w-8 h-8 rounded-lg flex items-center justify-center bg-primary/15">
+              <Cloud className="w-4 h-4 text-primary-light" />
+            </div>
+            <h2 className="text-section-title text-foreground">存储与备份</h2>
+          </div>
+          <p className="text-xs text-muted-foreground mb-6">
+            COS 与自动备份配置保存后立即生效；留空字段会回退到 .env
+            中的同名配置。密钥字段以 **** 显示，保持 **** 表示不修改。
+          </p>
+
+          <h3 className="text-label font-medium text-foreground mb-3">
+            腾讯云 COS 对象存储（可选）
+          </h3>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-label text-muted-foreground mb-2">SecretId</label>
+              <input
+                type="text"
+                value={settings.cosSecretId || ''}
+                onChange={(e) => setSettings({ ...settings, cosSecretId: e.target.value })}
+                className="input"
+                placeholder="AKID..."
+              />
+            </div>
+            <div>
+              <label className="block text-label text-muted-foreground mb-2">SecretKey</label>
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={settings.cosSecretKey || ''}
+                onChange={(e) => setSettings({ ...settings, cosSecretKey: e.target.value })}
+                className="input"
+                placeholder="留空或保持 **** 表示不修改"
+              />
+            </div>
+            <div>
+              <label className="block text-label text-muted-foreground mb-2">存储桶 Bucket</label>
+              <input
+                type="text"
+                value={settings.cosBucket || ''}
+                onChange={(e) => setSettings({ ...settings, cosBucket: e.target.value })}
+                className="input"
+                placeholder="myoj-1250000000"
+              />
+            </div>
+            <div>
+              <label className="block text-label text-muted-foreground mb-2">地域 Region</label>
+              <input
+                type="text"
+                value={settings.cosRegion || ''}
+                onChange={(e) => setSettings({ ...settings, cosRegion: e.target.value })}
+                className="input"
+                placeholder="ap-guangzhou"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <label className="block text-label text-muted-foreground mb-2">
+                访问域名（可选）
+              </label>
+              <input
+                type="text"
+                value={settings.cosPublicBaseUrl || ''}
+                onChange={(e) => setSettings({ ...settings, cosPublicBaseUrl: e.target.value })}
+                className="input"
+                placeholder="https://cdn.example.com，留空则使用默认域名"
+              />
+            </div>
+          </div>
+          <div className="mt-4 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={handleTestCos}
+              disabled={testingCos}
+              className="btn btn-secondary text-sm"
+            >
+              {testingCos ? '测试中...' : '测试已保存的 COS 配置'}
+            </button>
+            {cosTestResult && (
+              <span
+                className={`text-sm ${
+                  cosTestResult.type === 'success' ? 'text-success' : 'text-error'
+                }`}
+              >
+                {cosTestResult.msg}
+              </span>
+            )}
+          </div>
+
+          <div className="mt-6 border-t border-border pt-6">
+            <h3 className="text-label font-medium text-foreground mb-3">自动备份与保留策略</h3>
+
+            <div className="mb-4 flex items-center justify-between rounded-lg bg-white/5 p-4">
+              <div>
+                <p className="text-foreground font-medium">启用每日自动备份</p>
+                <p className="text-sm text-muted-foreground">
+                  到点自动生成备份包；配置 COS 时同步上传并清理过期云端备份
+                </p>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.backupAutoEnabled}
+                  onChange={(e) =>
+                    setSettings({ ...settings, backupAutoEnabled: e.target.checked })
+                  }
+                  className="sr-only peer"
+                />
+                <div className="w-11 h-6 bg-muted peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-primary/50 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary"></div>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-label text-muted-foreground mb-2">
+                  执行小时（0-23）
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={23}
+                  value={settings.backupAutoHour}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      backupAutoHour: Math.min(
+                        23,
+                        Math.max(0, Math.round(numOr(e.target.value, settings.backupAutoHour)))
+                      ),
+                    })
+                  }
+                  className="input"
+                />
+              </div>
+              <div>
+                <label className="block text-label text-muted-foreground mb-2">
+                  执行分钟（0-59）
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={59}
+                  value={settings.backupAutoMinute}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      backupAutoMinute: Math.min(
+                        59,
+                        Math.max(0, Math.round(numOr(e.target.value, settings.backupAutoMinute)))
+                      ),
+                    })
+                  }
+                  className="input"
+                />
+              </div>
+              <div>
+                <label className="block text-label text-muted-foreground mb-2">
+                  恢复口令（可选）
+                </label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={settings.backupAutoPassphrase || ''}
+                  onChange={(e) =>
+                    setSettings({ ...settings, backupAutoPassphrase: e.target.value })
+                  }
+                  className="input"
+                  placeholder="用于加密备份包内的系统密钥"
+                />
+              </div>
+              <div>
+                <label className="block text-label text-muted-foreground mb-2">
+                  保留天数（1-365）
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={settings.backupKeepDays}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      backupKeepDays: Math.min(
+                        365,
+                        Math.max(1, Math.round(numOr(e.target.value, settings.backupKeepDays)))
+                      ),
+                    })
+                  }
+                  className="input"
+                />
+              </div>
+              <div>
+                <label className="block text-label text-muted-foreground mb-2">
+                  保留份数（1-100）
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={settings.backupKeepCount}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      backupKeepCount: Math.min(
+                        100,
+                        Math.max(1, Math.round(numOr(e.target.value, settings.backupKeepCount)))
+                      ),
+                    })
+                  }
+                  className="input"
+                />
+              </div>
+              <div>
+                <label className="block text-label text-muted-foreground mb-2">
+                  单包大小上限 (MB)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={51200}
+                  value={settings.backupMaxSizeMb}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      backupMaxSizeMb: Math.min(
+                        51200,
+                        Math.max(1, Math.round(numOr(e.target.value, settings.backupMaxSizeMb)))
+                      ),
+                    })
+                  }
+                  className="input"
+                />
+              </div>
             </div>
           </div>
         </div>

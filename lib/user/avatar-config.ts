@@ -6,13 +6,10 @@
  */
 
 /**
- * 是否允许「上传自定义头像」。
- *
- * 当前临时关闭：仅允许从内置头像库（public/avatars/）中选择。
- * 需要恢复上传功能时，把此常量改回 `true` 即可 —— 设置页 UI 会自动切回
- * AvatarUploader，服务端（3 个 upload 路由 + server.ts 分片直通路径）也会随之放行。
+ * 头像上传开关已迁移到「后台 → 系统设置 → 权限设置 → 允许自定义头像」。
+ * 默认关闭，仅允许从内置头像库（public/avatars/）中选择。
+ * 运行开关见 lib/settings.ts 的 isAvatarUploadEnabled()。
  */
-export const AVATAR_UPLOAD_ENABLED = false
 
 /** 内置头像所在目录前缀（对应 public/avatars/ 下的静态 SVG） */
 export const BUILTIN_AVATAR_PREFIX = '/avatars/'

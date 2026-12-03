@@ -4,7 +4,7 @@
 import { withApi, ok, throw400, throw403, ApiError } from '@/lib/api/withApi'
 import { saveChunk, isValidUploadId } from '@/lib/upload'
 import { assertAvatarUploadOwner } from '@/lib/avatar-upload-registry'
-import { AVATAR_UPLOAD_ENABLED } from '@/lib/user/avatar-config'
+import { isAvatarUploadEnabled } from '@/lib/settings'
 import { logger } from '@/lib/logger'
 
 /** 单个分片大小上限：2MB（init 路由推荐 1MB，允许一定余量） */
@@ -15,8 +15,8 @@ const MAX_CHUNK_INDEX = 1000
 const MAX_REQUEST_BODY = 3 * 1024 * 1024
 
 export const POST = withApi.auth(async (req, _ctx, { user }) => {
-  // 头像上传总开关：AVATAR_UPLOAD_ENABLED=false 时拒绝（防止绕过前端直接调用）
-  if (!AVATAR_UPLOAD_ENABLED) {
+  // 头像上传总开关（后台系统设置）：关闭时拒绝，防止绕过前端直接调用
+  if (!isAvatarUploadEnabled()) {
     throw403('头像上传功能已关闭，请从内置头像库中选择')
   }
   // 关键修复：自定义 server 模式下（tsx server.ts + Next 16），req.formData() 在 multipart/form-data

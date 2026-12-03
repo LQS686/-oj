@@ -5,16 +5,15 @@
  * 到点后复用 runBackup 生成 .dsoj.gz；若已配置 COS，runBackup 会同步上传
  * backups/<fileName>（对象 ACL 强制 private），本地仍按保留策略清理。
  *
- * 环境变量：
- *   BACKUP_AUTO_ENABLED     true 时开启（默认关闭）
- *   BACKUP_AUTO_HOUR        每天执行的小时（0-23，默认 3）
- *   BACKUP_AUTO_MINUTE      分钟（0-59，默认 0）
- *   BACKUP_AUTO_PASSPHRASE  可选：打包系统密钥用的恢复口令
+ * 配置来源：后台「系统设置 → 存储与备份」（保存后热更新）。
+ * 未配置时回退环境变量：
+ *   BACKUP_AUTO_ENABLED / BACKUP_AUTO_HOUR / BACKUP_AUTO_MINUTE / BACKUP_AUTO_PASSPHRASE
  */
 import 'server-only'
 import { existsSync, readdirSync, statSync } from 'fs'
 import { join } from 'path'
 import { logger } from '@/lib/logger'
+import { getBackupRuntimeConfigSync } from '@/lib/settings'
 import { getBackupConfig } from './config'
 import { createJob, hasRunningJob } from './jobs'
 import { runBackup } from './create'
@@ -49,23 +48,17 @@ let running = false
 let nextRunAtMs: number | null = null
 let lastError: string | null = null
 
-function toIntInRange(raw: string | undefined, fallback: number, min: number, max: number): number {
-  const parsed = parseInt(raw ?? '', 10)
-  if (!Number.isFinite(parsed) || parsed < min || parsed > max) return fallback
-  return parsed
-}
-
 function pad2(n: number): string {
   return String(n).padStart(2, '0')
 }
 
 export function getAutoBackupConfig(): AutoBackupConfig {
-  const enabledRaw = (process.env.BACKUP_AUTO_ENABLED || '').trim().toLowerCase()
+  const s = getBackupRuntimeConfigSync()
   return {
-    enabled: ['1', 'true', 'yes', 'on'].includes(enabledRaw),
-    hour: toIntInRange(process.env.BACKUP_AUTO_HOUR, 3, 0, 23),
-    minute: toIntInRange(process.env.BACKUP_AUTO_MINUTE, 0, 0, 59),
-    passphrase: process.env.BACKUP_AUTO_PASSPHRASE?.trim() || undefined,
+    enabled: s.autoEnabled,
+    hour: s.autoHour,
+    minute: s.autoMinute,
+    passphrase: s.passphrase || undefined,
   }
 }
 
@@ -150,7 +143,7 @@ export function startAutoBackupScheduler(): void {
 
   const config = getAutoBackupConfig()
   if (!config.enabled) {
-    logger.info('[backup] 自动备份未启用（BACKUP_AUTO_ENABLED != true）')
+    logger.info('[backup] 自动备份未启用（后台系统设置中关闭）')
     return
   }
 
@@ -164,6 +157,35 @@ export function startAutoBackupScheduler(): void {
   })
 
   scheduleNext(catchUp ? 60_000 : undefined)
+}
+
+/**
+ * 后台保存「存储与备份」后热更新调度：
+ * 开启/修改时间 → 重新计算下次执行；关闭 → 清除定时器。
+ */
+export function applyAutoBackupRuntimeConfig(): void {
+  if (!started) {
+    startAutoBackupScheduler()
+    return
+  }
+
+  if (timer) {
+    clearTimeout(timer)
+    timer = null
+  }
+  nextRunAtMs = null
+
+  const config = getAutoBackupConfig()
+  if (!config.enabled) {
+    logger.info('[backup] 自动备份已关闭')
+    return
+  }
+
+  logger.info('[backup] 自动备份配置已更新', {
+    schedule: `${pad2(config.hour)}:${pad2(config.minute)}`,
+    cosUpload: isCosConfigured(),
+  })
+  scheduleNext()
 }
 
 /** 供管理端展示的自动备份状态 */

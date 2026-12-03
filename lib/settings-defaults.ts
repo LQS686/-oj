@@ -42,6 +42,8 @@ export const defaultSettings = {
   siteDescription: '代码如山·算法为径·陪你从入门到顶峰',
   allowRegistration: true,
   allowGuestSubmission: false,
+  /** 是否允许用户上传自定义头像（关闭时仅可使用内置头像库） */
+  allowAvatarUpload: false,
   defaultLanguage: 'cpp',
   maxSubmissionSize: 65536,
   smtpHost: '',
@@ -53,6 +55,22 @@ export const defaultSettings = {
   // 是否启用 SSL（QQ 邮箱端口 465 需为 true，587 通常为 false）
   smtpSecure: true,
   judge: { ...defaultJudgeSettings },
+  // —— 存储与备份（后台可配；未配置时回退到 COS_* / BACKUP_* 环境变量） ——
+  cosSecretId: '',
+  /** COS SecretKey（加密存储；对外返回掩码） */
+  cosSecretKey: '',
+  cosBucket: '',
+  cosRegion: '',
+  /** CDN / 自定义访问域名；留空时按 bucket+region 推导默认域名 */
+  cosPublicBaseUrl: '',
+  backupAutoEnabled: false,
+  backupAutoHour: 3,
+  backupAutoMinute: 0,
+  /** 自动备份恢复口令（加密存储；用于在备份包内加密系统密钥） */
+  backupAutoPassphrase: '',
+  backupKeepDays: 7,
+  backupKeepCount: 7,
+  backupMaxSizeMb: 4096,
 }
 
 export type SystemSettings = typeof defaultSettings

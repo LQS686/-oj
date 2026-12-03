@@ -17,7 +17,6 @@ import dotenv from 'dotenv'
 import { logger } from './lib/logger'
 import { saveChunk, isValidUploadId } from './lib/upload'
 import { assertAvatarUploadOwner } from './lib/avatar-upload-registry'
-import { AVATAR_UPLOAD_ENABLED } from './lib/user/avatar-config'
 import { ApiError, errorLike } from '@/lib/api/errors'
 import { checkRateLimit, getClientIPFromHeaders } from './lib/rate-limit'
 import jwt from 'jsonwebtoken'
@@ -124,7 +123,8 @@ async function handleAvatarChunkDirect(
   res: ServerResponse
 ): Promise<boolean> {
   // 头像上传总开关（与 3 个 upload 路由一致）：关闭时此直通路径同步拒绝
-  if (!AVATAR_UPLOAD_ENABLED) {
+  const { isAvatarUploadEnabled } = await import('./lib/settings')
+  if (!isAvatarUploadEnabled()) {
     writeJson(res, 403, {
       success: false,
       code: 'FORBIDDEN',

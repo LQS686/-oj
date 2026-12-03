@@ -160,7 +160,7 @@ sudo bash scripts/bt-deploy.sh --prune
 
 > 本版本**没有新增必填环境变量**，不会出现「缺变量导致容器起不来」；新增的 `MONGO_WIREDTIGER_CACHE_GB` 为可选项，脚本会按默认 `0.5` 自动补齐。
 >
-> 腾讯云 COS（`COS_*`）与自动备份（`BACKUP_AUTO_*`）均为可选：升级脚本检测到 `.env` 中尚无相关字段时，会自动追加注释模板；填写后重启生效。参考 `.env.example` 中的对应段落。
+> 腾讯云 COS（`COS_*`）与自动备份（`BACKUP_AUTO_*`）均为可选：**推荐直接在后台「系统设置 → 存储与备份」配置**（保存即时生效，数据库优先）；`.env` 中的同名配置仅作为回退。升级脚本检测到 `.env` 中尚无相关字段时，会自动追加注释模板。参考 `.env.example` 中的对应段落。
 >
 > 宿主内存加固（swap / OOM 免疫 / 看门狗 cron）在升级时**由脚本自动完成**，无需手动操作；若此前用 `--skip-*` 跳过了，可手动补齐：`scripts/setup-swap.sh`、`scripts/setup-oom-protection.sh`、`scripts/oj-watchdog.sh --install`（均可重复执行）。
 
@@ -195,7 +195,7 @@ sudo bash scripts/bt-deploy.sh --no-build                          # 仅重启�
 #### 3) 升级后建议执行（非配置项）
 
 - **判题口径变更** — `_pc(points)` 部分分映射、多字节字符跨读取缓冲区、`ignore-spaces` 行结构（PE）、`default` 模式多输出（OLE）等已调整；若希望历史提交与新口径一致，请对相关题目执行**重测（rejudge）**。
-- **头像上传** — 本版本默认**关闭自定义头像上传**，改用内置头像库。要恢复需把 `lib/user/avatar-config.ts` 的 `AVATAR_UPLOAD_ENABLED` 改为 `true` 并重建镜像，**无需环境变量**。
+- **头像上传** — 默认**关闭自定义头像上传**，改用内置头像库。开关已移到后台「系统设置 → 权限设置 → 允许自定义头像上传」，保存后即时生效，无需重建镜像。
 
 ---
 

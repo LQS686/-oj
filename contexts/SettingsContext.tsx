@@ -33,8 +33,9 @@ function mergePublicSettings(
   const merged: SystemSettings = {
     ...defaultSettings,
     ...data,
-    // 公开接口未返回的字段保持默认；注册开关必须以接口为准
+    // 公开接口未返回的字段保持默认；注册/头像上传开关必须以接口为准
     allowRegistration: data.allowRegistration === true,
+    allowAvatarUpload: data.allowAvatarUpload === true,
     judge: { ...defaultSettings.judge },
   }
   // 防御：若 API 返回空字符串（绕过后端校验的脏数据），回退到默认品牌信息

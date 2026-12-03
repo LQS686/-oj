@@ -2,9 +2,10 @@
  * lib/backup/config.ts
  * 备份/恢复相关配置：目录、保留策略、体积上限（全部可选，含默认值）。
  *
- * 注意：保留策略只读（走环境变量），不在数据库里持久化，避免引入新集合。
+ * 保留策略优先后台「存储与备份」配置，未配置时回退 BACKUP_* 环境变量。
  */
 import { join } from 'path'
+import { getBackupRuntimeConfigSync } from '@/lib/settings'
 
 export interface BackupConfig {
   /** 备份包存放目录（容器内建议挂卷） */
@@ -17,19 +18,15 @@ export interface BackupConfig {
   maxSizeMb: number
 }
 
-function toPositiveInt(value: string | undefined, fallback: number, max: number): number {
-  const parsed = parseInt(value ?? '', 10)
-  if (!Number.isFinite(parsed) || parsed <= 0) return fallback
-  return Math.min(parsed, max)
-}
-
 export function getBackupConfig(): BackupConfig {
   const dir = process.env.BACKUP_DIR?.trim() || join(process.cwd(), 'data', 'backups')
+  // 保留策略优先读后台「存储与备份」，未配置时由 settings 层回退到 BACKUP_* 环境变量
+  const runtime = getBackupRuntimeConfigSync()
   return {
     dir,
-    keepDays: toPositiveInt(process.env.BACKUP_KEEP_DAYS, 7, 365),
-    keepCount: toPositiveInt(process.env.BACKUP_KEEP_COUNT, 7, 100),
-    maxSizeMb: toPositiveInt(process.env.BACKUP_MAX_SIZE_MB, 4096, 51200),
+    keepDays: runtime.keepDays,
+    keepCount: runtime.keepCount,
+    maxSizeMb: runtime.maxSizeMb,
   }
 }
 

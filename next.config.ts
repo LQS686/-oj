@@ -57,7 +57,8 @@ const nextConfig: NextConfig = {
       // img-src 白名单：允许常见 OJ 题库图床（洛谷/Codeforces/AtCoder/Hydro/牛客等）加载题目图片
       // 题面常含跨域图片资源，白名单需覆盖主流图床域名，否则 CSP 会静默拦截图片加载
       "img-src 'self' data: blob: http://localhost:* " +
-        (cosImageOrigin ? `${cosImageOrigin} ` : '') + // COS 上传资源（头像）
+        'https://*.myqcloud.com ' + // 腾讯云 COS 默认域名（后台可配 bucket/region）
+        (cosImageOrigin ? `${cosImageOrigin} ` : '') + // 自定义 CDN / COS 域名（环境变量）
         'https://*.googleusercontent.com ' + // Google 头像
         'https://cdn.luogu.com.cn https://*.cdn.luogu.com.cn ' + // 洛谷图床
         'https://codeforces.com https://*.codeforces.com ' + // Codeforces

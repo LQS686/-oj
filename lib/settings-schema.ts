@@ -34,6 +34,7 @@ export const systemSettingsUpdateSchema = z.object({
   siteDescription: z.string().max(500).optional(),
   allowRegistration: z.boolean().optional(),
   allowGuestSubmission: z.boolean().optional(),
+  allowAvatarUpload: z.boolean().optional(),
   // 与 lib/judge/compiler.ts languageConfigs 对齐（当前仅 cpp/c/python）
   defaultLanguage: z.enum(['cpp', 'c', 'python']).optional(),
   /** 字节数；UI 以 KB 展示，提交前需换算 */
@@ -50,6 +51,19 @@ export const systemSettingsUpdateSchema = z.object({
   smtpPassword: z.string().max(500).optional(),
   smtpSecure: z.boolean().optional(),
   judge: judgeSettingsSchema.optional(),
+  // —— 存储与备份 ——
+  cosSecretId: z.string().max(200).optional(),
+  cosSecretKey: z.string().max(500).optional(),
+  cosBucket: z.string().max(200).optional(),
+  cosRegion: z.string().max(100).optional(),
+  cosPublicBaseUrl: z.string().max(300).optional(),
+  backupAutoEnabled: z.boolean().optional(),
+  backupAutoHour: z.number().int().min(0).max(23).optional(),
+  backupAutoMinute: z.number().int().min(0).max(59).optional(),
+  backupAutoPassphrase: z.string().max(200).optional(),
+  backupKeepDays: z.number().int().min(1).max(365).optional(),
+  backupKeepCount: z.number().int().min(1).max(100).optional(),
+  backupMaxSizeMb: z.number().int().min(1).max(51200).optional(),
 })
 // 默认 strip：忽略前端回传的 message 等非配置字段，同时校验已知字段类型
 
