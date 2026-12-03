@@ -8,7 +8,7 @@
 #   升级更新：          sudo bash scripts/bt-deploy.sh --yes
 #   切换域名：          sudo bash scripts/bt-deploy.sh https://新域名
 #   仅重启不重建：      sudo bash scripts/bt-deploy.sh --no-build
-#   深度清理构建缓存：  sudo bash scripts/bt-deploy.sh --prune
+#   清空全部构建缓存：  sudo bash scripts/bt-deploy.sh --prune
 #   跳过镜像加速配置：  sudo bash scripts/bt-deploy.sh --skip-mirror
 #   跳过 swap 配置：    sudo bash scripts/bt-deploy.sh --skip-swap
 #   不装内存看门狗：    sudo bash scripts/bt-deploy.sh --skip-watchdog
@@ -41,7 +41,7 @@ usage() {
 
   站点URL           https://dsoj.run 或 http://IP（首次必填；升级时可省略）
   --no-build        跳过镜像构建，仅 up -d + 健康检查（配置热更适用）
-  --prune           构建后清理 7 天前的 BuildKit 缓存（默认仅清悬空镜像）
+  --prune           额外清空全部 BuildKit 缓存（默认已自动只保留最近一次构建缓存）
   --skip-mirror     不写入 /etc/docker/daemon.json 镜像加速
   --skip-swap       不自动配置 swap（低配机器不建议跳过）
   --skip-watchdog   不安装内存/磁盘看门狗 cron
@@ -1100,12 +1100,32 @@ docker image prune -f >/dev/null || true
 PROJECT_NAME="$(basename "$PROJECT_DIR" | tr '[:upper:]' '[:lower:]')"
 docker container prune -f --filter "label=com.docker.compose.project=${PROJECT_NAME}" >/dev/null 2>&1 || \
   docker container prune -f --filter "label=com.docker.compose.project=$(basename "$PROJECT_DIR")" >/dev/null 2>&1 || true
-if [[ "$DO_PRUNE" -eq 1 ]]; then
-  docker builder prune -af --filter "until=168h" >/dev/null 2>&1 || true
-  info "已清理悬空镜像/容器，并清理 7 天前 BuildKit 缓存（--prune）"
+
+# 构建缓存只保留最近一次构建使用的部分：
+#   BUILD_CACHE_KEEP_STORAGE  缓存总大小上限（默认 4GB；设为 0 表示清空全部）
+#   BUILD_CACHE_MAX_AGE       只保留最近多久用过的缓存（默认 24h）
+# 旧的 Dockerfile 层/apt 包会按“最久未使用”优先删除，避免历史构建把磁盘撑满。
+BUILD_CACHE_KEEP_STORAGE="${BUILD_CACHE_KEEP_STORAGE:-4GB}"
+BUILD_CACHE_MAX_AGE="${BUILD_CACHE_MAX_AGE:-24h}"
+if [[ "$BUILD_CACHE_KEEP_STORAGE" == "0" ]]; then
+  docker builder prune -af >/dev/null 2>&1 || true
+  info "已清空 BuildKit 构建缓存（BUILD_CACHE_KEEP_STORAGE=0）"
 else
-  info "已清理悬空镜像/容器（保留 BuildKit 缓存；需要深度清理请加 --prune）"
+  before_size="$(du -sh /var/lib/docker/buildkit 2>/dev/null | awk '{print $1}' || true)"
+  docker builder prune -f \
+    --filter "until=${BUILD_CACHE_MAX_AGE}" \
+    --keep-storage="${BUILD_CACHE_KEEP_STORAGE}" >/dev/null 2>&1 || true
+  after_size="$(du -sh /var/lib/docker/buildkit 2>/dev/null | awk '{print $1}' || true)"
+  info "构建缓存已裁剪：保留最近 ${BUILD_CACHE_MAX_AGE} / 最多 ${BUILD_CACHE_KEEP_STORAGE}（${before_size:-?} → ${after_size:-?}）"
 fi
+
+if [[ "$DO_PRUNE" -eq 1 ]]; then
+  # 显式 --prune：彻底清空构建缓存 + 清理未使用镜像（下次构建会重新下载依赖）
+  docker builder prune -af >/dev/null 2>&1 || true
+  info "已额外清空全部 BuildKit 缓存（--prune）"
+fi
+
+docker system df 2>/dev/null || true
 
 # ============================================================
 # 5. 启动服务（先依赖，再 app）

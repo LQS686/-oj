@@ -216,13 +216,23 @@ docker compose up -d 2>/dev/null || docker-compose up -d
 
 ### 清理构建垃圾
 
+推荐使用脚本（默认只保留最近一次构建使用过的缓存，≤4GB、24h 内）：
+
+```bash
+sudo bash scripts/cleanup-disk.sh          # 安全清理（日常用）
+sudo bash scripts/cleanup-disk.sh --all    # 清空全部构建缓存 + 未使用镜像（下次构建较慢）
+```
+
+手动等价命令：
+
 ```bash
 docker system df
 docker image prune -f
-docker container prune -f
-# 仅清 7 天前的 build cache（保留近期 BuildKit 缓存，切勿 -af 全清）
-docker builder prune -af --filter "until=168h"
+# 构建缓存按“最近使用时间 + 总大小”双限制裁剪
+docker builder prune -f --filter "until=24h" --keep-storage=4GB
 ```
+
+`bt-deploy.sh` 每次部署后也会自动执行同样的缓存裁剪，无需手动处理。
 
 ⚠️ **禁止**：`docker system prune -af --volumes`（会删掉 mongo/redis 数据卷）。
 
