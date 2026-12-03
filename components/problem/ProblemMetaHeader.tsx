@@ -2,10 +2,9 @@
 
 /**
  * 题目元信息头部（作业详情页：渲染于代码编辑器顶部）
- * 默认紧凑单行：时限 / 内存 / 难度；标签可折叠。
+ * 默认紧凑单行：时限 / 内存 / 难度；标签始终完整展开，超出自动换行。
  */
-import { useState } from 'react'
-import { Timer, MemoryStick, ChevronDown, ChevronUp } from 'lucide-react'
+import { Timer, MemoryStick } from 'lucide-react'
 import { getDifficultyClass } from '@/lib/status'
 
 export interface ProblemMetaHeaderProps {
@@ -17,8 +16,6 @@ export interface ProblemMetaHeaderProps {
   hideDifficultyAndTags?: boolean
 }
 
-const TAG_COLLAPSE_THRESHOLD = 3
-
 export default function ProblemMetaHeader({
   timeLimit,
   memoryLimit,
@@ -26,13 +23,8 @@ export default function ProblemMetaHeader({
   difficulty,
   hideDifficultyAndTags = false,
 }: ProblemMetaHeaderProps) {
-  const [expanded, setExpanded] = useState(false)
-
   const showDifficulty = !hideDifficultyAndTags && !!difficulty
   const hasTags = !hideDifficultyAndTags && Array.isArray(tags) && tags.length > 0
-  const needsCollapse = hasTags && tags!.length > TAG_COLLAPSE_THRESHOLD
-  const visibleTags = needsCollapse && !expanded ? tags!.slice(0, TAG_COLLAPSE_THRESHOLD) : tags!
-  const hiddenCount = needsCollapse ? tags!.length - TAG_COLLAPSE_THRESHOLD : 0
 
   return (
     <div className="px-4 py-2.5 space-y-1.5 bg-muted/30">
@@ -52,7 +44,7 @@ export default function ProblemMetaHeader({
 
       {hasTags && (
         <div className="flex flex-wrap items-center gap-1">
-          {visibleTags.map((tag) => (
+          {tags!.map((tag) => (
             <span
               key={tag}
               className="inline-flex items-center px-1.5 py-0.5 rounded text-xs bg-muted/60 text-muted-foreground"
@@ -60,23 +52,6 @@ export default function ProblemMetaHeader({
               {tag}
             </span>
           ))}
-          {needsCollapse && (
-            <button
-              type="button"
-              onClick={() => setExpanded((v) => !v)}
-              className="inline-flex items-center gap-0.5 text-xs text-primary-light hover:bg-primary/10 px-1.5 py-0.5 rounded transition-colors cursor-pointer"
-            >
-              {expanded ? (
-                <>
-                  收起 <ChevronUp className="w-3 h-3" />
-                </>
-              ) : (
-                <>
-                  +{hiddenCount} <ChevronDown className="w-3 h-3" />
-                </>
-              )}
-            </button>
-          )}
         </div>
       )}
     </div>

@@ -4,7 +4,7 @@ import { useState, useEffect, useMemo, useCallback, type ReactNode } from 'react
 import { useDeferredEffect } from '@/hooks/useDeferredEffect'
 import { motion, AnimatePresence } from 'motion/react'
 import { ListEmptyState } from '@/components/common'
-import { AlertCircle, Wifi, Edit3 } from 'lucide-react'
+import { AlertCircle, Edit3 } from 'lucide-react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { useUser } from '@/contexts/UserContext'
 import ProblemWorkspaceShell from '@/components/problem/ProblemWorkspaceShell'
@@ -306,7 +306,6 @@ export default function ProblemPageClient({
     lastResult,
     showResultModal,
     judgeProgress,
-    isConnected,
     submittingRef,
     beginSubmitSession,
     bindSubmission,
@@ -454,7 +453,7 @@ export default function ProblemPageClient({
   return (
     <div className="min-h-screen pb-20 lg:pb-8">
       <PageContainer variant="workspace" className="pt-4 pb-6">
-        <div className="flex flex-wrap items-center gap-3 mb-3">
+        <div className="flex flex-wrap items-center gap-3 mb-5">
           <span className="font-mono text-sm font-bold text-primary-light bg-primary/10 px-3 py-1 rounded-lg">
             {problem.problemNumber || problem.id}
           </span>
@@ -468,13 +467,6 @@ export default function ProblemPageClient({
             </Link>
           )}
         </div>
-
-        {user && isConnected && (
-          <div className="flex items-center gap-1.5 mb-6 text-xs text-secondary hover:text-secondary-light transition-colors duration-300 group">
-            <Wifi className="w-3.5 h-3.5 transition-transform duration-300" />
-            <span>实时连接</span>
-          </div>
-        )}
 
         <ProblemWorkspaceShell
           codeMode={activeTab === 'code'}
