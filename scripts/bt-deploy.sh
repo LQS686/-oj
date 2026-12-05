@@ -34,6 +34,18 @@ SKIP_SWAP=0
 SKIP_WATCHDOG=0
 FORCE_TYPE_CHECK=0
 ASSUME_YES=0
+CHECK_ONLY=0
+KEEP_BUILD_CACHE=0
+# 部署并发锁：两个部署同时跑会互相覆盖镜像/端口/数据库同步
+DEPLOY_LOCK_FILE="${DEPLOY_LOCK_FILE:-/var/lock/oj-deploy.lock}"
+# 构建资源阈值（可用环境变量覆盖：sudo BUILD_MIN_FREE_GB=10 bash scripts/bt-deploy.sh）
+BUILD_MIN_FREE_GB="${BUILD_MIN_FREE_GB:-8}"
+BUILD_MIN_AVAIL_MB="${BUILD_MIN_AVAIL_MB:-1024}"
+BUILD_GUARD_MIN_MEM_MB="${BUILD_GUARD_MIN_MEM_MB:-256}"
+BUILD_GUARD_MIN_DISK_MB="${BUILD_GUARD_MIN_DISK_MB:-1024}"
+BUILD_GUARD_MAX_SECONDS="${BUILD_GUARD_MAX_SECONDS:-3600}"
+BUILD_GUARD_RESTART_DOCKER="${BUILD_GUARD_RESTART_DOCKER:-1}"
+BUILD_CACHE_KEEP_MB="${BUILD_CACHE_KEEP_MB:-1536}"
 
 usage() {
   cat <<USAGE
@@ -42,12 +54,22 @@ usage() {
   站点URL           https://dsoj.run 或 http://IP（首次必填；升级时可省略）
   --no-build        跳过镜像构建，仅 up -d + 健康检查（配置热更适用）
   --prune           额外清空全部 BuildKit 缓存（默认已自动只保留最近一次构建缓存）
+  --keep-cache      构建后不裁剪 BuildKit 缓存（默认裁剪到 ${BUILD_CACHE_KEEP_MB}MB）
+  --check           只做资源预检（磁盘/内存/swap/缓存），不部署
   --skip-mirror     不写入 /etc/docker/daemon.json 镜像加速
   --skip-swap       不自动配置 swap（低配机器不建议跳过）
   --skip-watchdog   不安装内存/磁盘看门狗 cron
   --type-check      强制在构建期执行 TypeScript 类型检查（低配机器有 OOM 风险）
   -y, --yes         跳过所有交互确认（宝塔终端推荐使用，避免 read 阻塞卡死终端）
   -h, --help        显示帮助
+
+构建保护（可用环境变量覆盖）：
+  BUILD_MIN_FREE_GB=8          构建前要求的最小磁盘可用空间
+  BUILD_MIN_AVAIL_MB=1024      构建前要求的最小「可用内存 + swap」
+  BUILD_GUARD_MIN_MEM_MB=256   构建中可用内存低于此值时中止构建
+  BUILD_GUARD_MIN_DISK_MB=1024 构建中磁盘低于此值时中止构建（0 = 关闭磁盘守卫）
+  BUILD_GUARD_RESTART_DOCKER=1 内存到临界值时重启 docker 终止构建（否则只杀客户端）
+  BUILD_CACHE_KEEP_MB=1536     BuildKit 缓存保留上限（40G 小盘建议 1024~2048）
 USAGE
 }
 
@@ -55,6 +77,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --no-build) NO_BUILD=1; shift ;;
     --prune) DO_PRUNE=1; shift ;;
+    --keep-cache) KEEP_BUILD_CACHE=1; shift ;;
+    --check) CHECK_ONLY=1; shift ;;
     --skip-mirror) SKIP_MIRROR=1; shift ;;
     --skip-swap) SKIP_SWAP=1; shift ;;
     --skip-watchdog) SKIP_WATCHDOG=1; shift ;;
@@ -556,6 +580,105 @@ ensure_build_network() {
   exit 1
 }
 
+# ------------------------------------------------------------
+# 构建前资源预检 + 垃圾回收
+# 40G 小盘 + 4G 内存的组合，最常见的两个死法：
+#   磁盘写满（ENOSPC → 构建失败 → 严重时 I/O 卡死）
+#   内存换页抖动（构建 swap thrash → 面板/SSH 全部无响应，只能强制重启）
+# ------------------------------------------------------------
+preflight_build_resources() {
+  step "构建资源预检"
+
+  if [[ -f "$PROJECT_DIR/scripts/deploy/disk-hygiene.sh" ]]; then
+    info "先回收一次构建垃圾（悬空镜像 / 过期 BuildKit 缓存）"
+    if ! bash "$PROJECT_DIR/scripts/deploy/disk-hygiene.sh" --keep-cache-mb "$BUILD_CACHE_KEEP_MB" >/tmp/oj-disk-hygiene.log 2>&1; then
+      warn "垃圾回收未完全成功（详见 /tmp/oj-disk-hygiene.log），继续执行"
+    fi
+  fi
+
+  local disk_mb mem_avail swap_free ram_total
+  disk_mb="$(df -Pm "$PROJECT_DIR" | awk 'NR==2{printf "%d", $4}')"
+  mem_avail="$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo)"
+  swap_free="$(awk '/^SwapFree:/{printf "%d", $2/1024}' /proc/meminfo)"
+  ram_total="$(awk '/^MemTotal:/{printf "%d", $2/1024}' /proc/meminfo)"
+
+  echo "  磁盘可用 ${disk_mb}MB ｜ 内存可用 ${mem_avail}MB ｜ swap 空闲 ${swap_free}MB"
+
+  if (( disk_mb < BUILD_MIN_FREE_GB * 1024 )); then
+    err "磁盘可用 ${disk_mb}MB，低于构建要求 ${BUILD_MIN_FREE_GB}GB，已中止"
+    echo "  清理后重试: bash scripts/deploy/disk-hygiene.sh"
+    echo "  或降低要求（不推荐）: BUILD_MIN_FREE_GB=6 sudo -E bash scripts/bt-deploy.sh"
+    exit 1
+  fi
+
+  if (( mem_avail + swap_free < BUILD_MIN_AVAIL_MB )); then
+    err "可用内存 + swap 仅 $((mem_avail + swap_free))MB，低于 ${BUILD_MIN_AVAIL_MB}MB，已中止"
+    echo "  先释放内存（或稍后再部署）；也可提高 swap: sudo bash scripts/setup-swap.sh --size 4"
+    exit 1
+  fi
+
+  if (( swap_free == 0 && ram_total <= 4608 )); then
+    warn "内存 ${ram_total}MB 但没有可用 swap：构建期极易整机假死"
+    echo "  建议先执行: sudo bash scripts/setup-swap.sh（幂等，重启后仍生效）"
+  fi
+}
+
+# ------------------------------------------------------------
+# 带资源守卫的构建：后台跑构建，前台跑守卫
+# 守卫触发时返回 2（区别于构建自身失败），由调用方决定是否尝试兜底方式
+# ------------------------------------------------------------
+run_guarded_build() {
+  local label="$1"
+  shift
+  local guard_log="${BUILD_GUARD_LOG:-/tmp/oj-build-guard.log}"
+  local guard_script="$PROJECT_DIR/scripts/deploy/build-guard.sh"
+  if [[ ! -f "$guard_script" ]]; then
+    warn "未找到构建守卫脚本，直接执行构建（无保护）"
+    "$@"
+    return $?
+  fi
+
+  local nice_cmd=(nice -n 10)
+  command -v ionice >/dev/null 2>&1 && nice_cmd+=(ionice -c 2 -n 7)
+
+  info "构建方式: ${label}（守卫: 内存>${BUILD_GUARD_MIN_MEM_MB}MB / 磁盘>${BUILD_GUARD_MIN_DISK_MB}MB / 超时 ${BUILD_GUARD_MAX_SECONDS}s）"
+  # setsid：让构建自成进程组，守卫可以整组杀掉，不会留下孤儿 docker CLI
+  setsid "${nice_cmd[@]}" "$@" &
+  local build_pid=$!
+
+  local guard_args=(
+    --pid "$build_pid"
+    --min-mem-mb "$BUILD_GUARD_MIN_MEM_MB"
+    --min-disk-mb "$BUILD_GUARD_MIN_DISK_MB"
+    --max-seconds "$BUILD_GUARD_MAX_SECONDS"
+    --log "$guard_log"
+  )
+  [[ "$BUILD_GUARD_RESTART_DOCKER" -eq 1 ]] && guard_args+=(--restart-docker-on-critical)
+
+  bash "$guard_script" "${guard_args[@]}"
+  local guard_rc=$?
+  if [[ "$guard_rc" -ne 0 ]]; then
+    wait "$build_pid" 2>/dev/null || true
+    case "$guard_rc" in
+      90)
+        err "构建已被资源守卫中止（内存或磁盘低于安全阈值）"
+        echo "  这比让整机假死好：旧镜像未受影响，站点仍在运行。"
+        ;;
+      91)
+        err "内存到达临界值，已重启 docker 以终止构建（容器 restart: always，会自动恢复）"
+        echo "  等 10 秒确认站点恢复再重试；反复出现请扩容内存或 swap"
+        ;;
+      *)
+        err "构建守卫异常退出（code=${guard_rc}）"
+        ;;
+    esac
+    echo "  守卫日志: ${guard_log}"
+    return 2
+  fi
+
+  wait "$build_pid"
+}
+
 # 用 buildx + 宿主机网络直接构建（默认构建方式）。
 # 适用于 Docker 容器 DNS 异常、无法访问 apt/npm 源的机器。
 # --allow=network.host 显式授权，避免 BuildKit 的「requesting privileges」交互失败。
@@ -812,6 +935,47 @@ require_cmd openssl
 require_cmd curl
 info "Docker $(docker --version | awk '{print $3}' | tr -d ',')"
 detect_compose
+
+# ------------------------------------------------------------
+# --check：只做资源体检，不部署（升级前先跑一遍，避免带着风险开构建）
+# ------------------------------------------------------------
+if [[ "$CHECK_ONLY" -eq 1 ]]; then
+  step "部署资源体检（--check）"
+  disk_kb="$(df -Pk "$PROJECT_DIR" | awk 'NR==2{print $4}')"
+  mem_total="$(awk '/^MemTotal:/{printf "%d", $2/1024}' /proc/meminfo)"
+  mem_avail="$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo)"
+  swap_total="$(awk '/^SwapTotal:/{printf "%d", $2/1024}' /proc/meminfo)"
+  swap_free="$(awk '/^SwapFree:/{printf "%d", $2/1024}' /proc/meminfo)"
+  echo "  磁盘可用:      $((disk_kb / 1024))MB（构建要求 ≥ ${BUILD_MIN_FREE_GB}GB）"
+  echo "  物理内存:      ${mem_total}MB（可用 ${mem_avail}MB）"
+  echo "  Swap:          总 ${swap_total}MB / 空闲 ${swap_free}MB"
+  echo "  内存+swap 可用: $((mem_avail + swap_free))MB（构建要求 ≥ ${BUILD_MIN_AVAIL_MB}MB）"
+  echo "  构建内存守卫:  低于 ${BUILD_GUARD_MIN_MEM_MB}MB 中止；低于 96MB 且 BUILD_GUARD_RESTART_DOCKER=1 时重启 docker"
+  echo "  缓存保留上限:  ${BUILD_CACHE_KEEP_MB}MB"
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    echo "  ---- docker system df ----"
+    docker system df 2>/dev/null | sed 's/^/  /'
+  fi
+  if [[ "$((disk_kb / 1024))" -lt "$((BUILD_MIN_FREE_GB * 1024))" ]]; then
+    warn "磁盘不足：可先执行 bash scripts/deploy/disk-hygiene.sh 清理"
+  fi
+  if [[ "$((mem_avail + swap_free))" -lt "$BUILD_MIN_AVAIL_MB" ]]; then
+    warn "内存余量不足：建议先停掉无关进程，或稍后再部署"
+  fi
+  exit 0
+fi
+
+# ------------------------------------------------------------
+# 部署并发锁：两个部署同时跑会互相覆盖镜像与数据库结构
+# ------------------------------------------------------------
+mkdir -p "$(dirname "$DEPLOY_LOCK_FILE")" 2>/dev/null || true
+exec 9>"$DEPLOY_LOCK_FILE" 2>/dev/null || true
+if ! flock -n 9 2>/dev/null; then
+  err "另一个部署正在进行（锁文件 ${DEPLOY_LOCK_FILE}）"
+  echo "  若确认没有其他部署在跑，可删除该文件后重试：rm -f ${DEPLOY_LOCK_FILE}"
+  exit 1
+fi
+info "已获取部署锁（${DEPLOY_LOCK_FILE}）"
 
 check_disk
 
@@ -1092,31 +1256,53 @@ else
   echo "  宿主内存 $((RAM_MB / 1024))GB | Node 堆上限 ${NODE_HEAP_MB}MB | ${BUILD_NOTE}"
 
   BUILD_OK=0
-  # 交互终端下强制 BuildKit 实时进度（与原版一致）；重定向/后台运行改用 plain，
-  # 避免日志文件里塞满 ANSI 控制字符。
+  # 后台构建没有 TTY，统一用 plain 进度（tty 进度在重定向/后台会刷满 ANSI）
   BUILD_PROGRESS=(--progress plain)
-  if [[ -t 1 ]]; then
-    BUILD_PROGRESS=(--progress tty)
-  fi
+
+  preflight_build_resources
 
   # 常规 compose 构建（已验证可用）；失败时再用 buildx + 宿主机网络兜底，
   # 规避部分机器容器 DNS / 内网镜像不可达的问题。
-  if compose build "${BUILD_PROGRESS[@]}" app; then
+  # 两种方式都跑在资源守卫下：内存/磁盘触阈值会主动中止，而不是拖死整机。
+  read -r -a COMPOSE_CMD <<<"$(compose_cli)"
+  GUARDED_RC=0
+  if run_guarded_build "compose build" "${COMPOSE_CMD[@]}" build "${BUILD_PROGRESS[@]}" app; then
     BUILD_OK=1
   else
+    GUARDED_RC=$?
+    # rc=2 表示被资源守卫中止：此时**不要**再试兜底构建，
+    # 否则会在内存/磁盘已经告急时再来一次峰值，把风险放大一倍。
+    if [[ "$GUARDED_RC" -eq 2 ]]; then
+      warn "构建被资源守卫中止，跳过兜底构建（避免连续两次内存峰值）"
+      err "本次部署已中止；请先降低构建并发/释放内存，或改用 --no-build 仅重启"
+      echo "  资源体检: sudo bash scripts/bt-deploy.sh --check"
+      exit 1
+    fi
     warn "常规构建失败，尝试使用宿主机网络构建（规避容器 DNS 问题）..."
-    if build_app_with_host_network; then
+    if run_guarded_build "buildx host-network" docker buildx build \
+      --progress plain \
+      --allow=network.host \
+      --network=host \
+      --build-arg "NEXT_PUBLIC_API_URL=${FRONTEND_URL}" \
+      --build-arg "NEXT_PUBLIC_BASE_URL=${FRONTEND_URL}" \
+      --build-arg "NODE_MAX_OLD_SPACE_MB=${NODE_MAX_OLD_SPACE_MB}" \
+      --build-arg "SKIP_TYPE_CHECK=${SKIP_TYPE_CHECK}" \
+      --build-arg "APT_MIRROR=${APT_MIRROR:-mirrors.aliyun.com}" \
+      -t oj-platform:app \
+      --load .; then
       BUILD_OK=1
     fi
   fi
 
   if [[ "$BUILD_OK" -ne 1 ]]; then
-    err "应用镜像构建失败"
+    err "应用镜像构建失败（旧镜像未受影响，站点仍在运行）"
     echo "  常见原因: 磁盘不足 / 镜像源超时 / 网络中断 / 内存不足被 OOM killer 杀掉"
     echo "  apt 阶段报 Temporary failure resolving: 先在宿主机执行 getent hosts mirrors.aliyun.com 检查 DNS"
     echo "  apt 镜像已内置多源回退，仍失败可重跑并指定: APT_MIRROR=mirrors.tencentyun.com sudo -E bash scripts/bt-deploy.sh"
     echo "  排查 OOM: dmesg -T | grep -i -E 'oom|killed process' | tail"
-    echo "  清理磁盘: docker image prune -f && df -h"
+    echo "  资源体检: sudo bash scripts/bt-deploy.sh --check"
+    echo "  清理磁盘: bash scripts/deploy/disk-hygiene.sh"
+    echo "  守卫日志: ${BUILD_GUARD_LOG:-/tmp/oj-build-guard.log}"
     echo "  低配机器建议后台构建（避免终端断连/无法中断）:"
     echo "    nohup sudo bash scripts/bt-deploy.sh --yes > /tmp/deploy.log 2>&1 & tail -f /tmp/deploy.log"
     exit 1
@@ -1126,35 +1312,34 @@ fi
 # ============================================================
 # 4. 清理 Docker 构建垃圾（防止磁盘被撑满）
 # ============================================================
-step "清理 Docker 悬空资源"
-docker image prune -f >/dev/null || true
-# 仅清理本项目（compose 项目名）的 stopped 容器，避免误删宝塔上其他项目的容器
+step "清理 Docker 构建垃圾"
 PROJECT_NAME="$(basename "$PROJECT_DIR" | tr '[:upper:]' '[:lower:]')"
+
+if [[ "$DO_PRUNE" -eq 1 ]]; then
+  # 显式 --prune：彻底清空构建缓存（下次构建会重新下载依赖）
+  docker builder prune -af >/dev/null 2>&1 || true
+  info "已清空全部 BuildKit 缓存（--prune）"
+fi
+
+# 仅清理本项目（compose 项目名）的 stopped 容器，避免误删宝塔上其他项目的容器
 docker container prune -f --filter "label=com.docker.compose.project=${PROJECT_NAME}" >/dev/null 2>&1 || \
   docker container prune -f --filter "label=com.docker.compose.project=$(basename "$PROJECT_DIR")" >/dev/null 2>&1 || true
 
-# 构建缓存只保留最近一次构建使用的部分：
-#   BUILD_CACHE_KEEP_STORAGE  缓存总大小上限（默认 4GB；设为 0 表示清空全部）
-#   BUILD_CACHE_MAX_AGE       只保留最近多久用过的缓存（默认 24h）
-# 旧的 Dockerfile 层/apt 包会按“最久未使用”优先删除，避免历史构建把磁盘撑满。
-BUILD_CACHE_KEEP_STORAGE="${BUILD_CACHE_KEEP_STORAGE:-4GB}"
-BUILD_CACHE_MAX_AGE="${BUILD_CACHE_MAX_AGE:-24h}"
-if [[ "$BUILD_CACHE_KEEP_STORAGE" == "0" ]]; then
-  docker builder prune -af >/dev/null 2>&1 || true
-  info "已清空 BuildKit 构建缓存（BUILD_CACHE_KEEP_STORAGE=0）"
+if [[ "$KEEP_BUILD_CACHE" -eq 1 ]]; then
+  info "已按 --keep-cache 跳过缓存裁剪（仅清理悬空镜像）"
+  docker image prune -f >/dev/null 2>&1 || true
+elif [[ -f "$PROJECT_DIR/scripts/deploy/disk-hygiene.sh" ]]; then
+  # 统一走治理脚本：悬空镜像 + 过期缓存（保留 ${BUILD_CACHE_KEEP_MB}MB）+ 占用报告
+  if bash "$PROJECT_DIR/scripts/deploy/disk-hygiene.sh" \
+    --keep-cache-mb "$BUILD_CACHE_KEEP_MB" >/tmp/oj-disk-hygiene.log 2>&1; then
+    info "构建垃圾已回收（缓存上限 ${BUILD_CACHE_KEEP_MB}MB，详见 /tmp/oj-disk-hygiene.log）"
+  else
+    warn "垃圾回收未完全成功，可手动执行: bash scripts/deploy/disk-hygiene.sh"
+  fi
+  sed -n '/根分区可用/p;/docker system df/,$p' /tmp/oj-disk-hygiene.log 2>/dev/null | head -20 | sed 's/^/  /'
 else
-  before_size="$(du -sh /var/lib/docker/buildkit 2>/dev/null | awk '{print $1}' || true)"
-  docker builder prune -f \
-    --filter "until=${BUILD_CACHE_MAX_AGE}" \
-    --keep-storage="${BUILD_CACHE_KEEP_STORAGE}" >/dev/null 2>&1 || true
-  after_size="$(du -sh /var/lib/docker/buildkit 2>/dev/null | awk '{print $1}' || true)"
-  info "构建缓存已裁剪：保留最近 ${BUILD_CACHE_MAX_AGE} / 最多 ${BUILD_CACHE_KEEP_STORAGE}（${before_size:-?} → ${after_size:-?}）"
-fi
-
-if [[ "$DO_PRUNE" -eq 1 ]]; then
-  # 显式 --prune：彻底清空构建缓存 + 清理未使用镜像（下次构建会重新下载依赖）
-  docker builder prune -af >/dev/null 2>&1 || true
-  info "已额外清空全部 BuildKit 缓存（--prune）"
+  docker image prune -f >/dev/null 2>&1 || true
+  docker builder prune -f --filter "until=24h" --keep-storage "${BUILD_CACHE_KEEP_MB}MB" >/dev/null 2>&1 || true
 fi
 
 docker system df 2>/dev/null || true

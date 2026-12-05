@@ -431,7 +431,7 @@ docker compose restart app
 13. **备份/恢复是管理员与空库引导专用** — 上传恢复接口仅系统管理员（`/api/admin/restore/upload`）或空库部署引导（`/api/setup/restore`）可用，大体积请求受 JWT + CSRF + 限流防护，普通接口不受影响。
 14. **两个大包上传路由已从 Next 中间件 matcher 排除** — Next 在 `/middleware`（proxy）会克隆请求体，默认只在内存保留前 `10MB`，会把大备份包截断。故 `api/admin/restore/upload` 与 `api/setup/restore` 被排除在 matcher 之外，保持请求体真流式（`lib/backup/restore-upload.ts` 边收边写临时文件，内存恒定）。这两条路由的 CSRF（同源 + 双提交 Cookie）与限流不再由全局中间件处理，改为在路由内显式调用 `guardLargeUploadRequest`（`lib/security/csrf.ts`）和 `restoreRateLimiter`（`lib/rate-limit.ts`，按 IP 每小时 10 次）执行，行为与全局中间件等价。其余接口仍走全局中间件，不受影响。
 
-15. **构建期内存与「整机假死」** — `docker build` 不受 `docker-compose.yml` 的 `mem_limit` 约束，会直接吃宿主机内存；`next build` 的类型检查阶段实测需数 GB 内存，4G 宿主 + 无 swap 时会触发整机 OOM（网站/宝塔面板/SSH 全部打不开，云控制台仍显示「运行中」）。部署脚本已自动处理：幂等配置 swap、为 sshd/nginx/面板设置 OOM 免疫、按宿主内存限制 Node 堆上限并在 ≤4G 时跳过构建期类型检查、安装看门狗 cron。详见上文《常见问题 → 服务器整机假死》。
+15. **构建期内存与「整机假死」** — `docker build` 不受 `docker-compose.yml` 的 `mem_limit` 约束，会直接吃宿主机内存；`next build` 的类型检查阶段实测需数 GB 内存，4G 宿主 + 无 swap 时会触发整机 OOM（网站/宝塔面板/SSH 全部打不开，云控制台仍显示「运行中」）。部署脚本已自动处理：幂等配置 swap、为 sshd/nginx/面板设置 OOM 免疫、按宿主内存限制 Node 堆上限并在 ≤4G 时跳过构建期类型检查、安装看门狗 cron；并在构建期间启用**资源守卫**（内存/磁盘触阈值即中止构建，必要时重启 docker 终止构建）与**构建前后垃圾回收**，详见《部署资源保护（防「构建卡住 → 整机假死」）》。
 
 > 16. **评测拓扑（2026-12 新增）** — `.env` 里 `JUDGE_QUEUE_DRIVER` 决定评测在哪跑：
 >     `memory`（默认）= app 容器内跑；`redis` = 拆出独立 worker（compose 的 `worker` 服务，属 `split` profile）。
@@ -452,6 +452,68 @@ docker compose restart app
 >     payload 形如 `{"text":"【大山OJ】[warning] ...","title":...,"severity":...,"details":{...}}`，可直接接飞书/Slack 自定义机器人，也允许内网自建接收端。改完重启 app 生效。
 
 更细的编译 / 评测相关说明见仓库历史注释与 `Dockerfile`。
+
+---
+
+## 部署资源保护（防「构建卡住 → 整机假死」）
+
+### 为什么会在构建时假死
+
+`docker build` **不受** `docker-compose.yml` 里 `mem_limit` 的约束，它直接吃宿主机内存。
+在 4G 内存的机器上，`next build`（尤其是类型检查/SWC）峰值可达数 GB：
+
+- 内核开始大量换页 → **swap 抖动**：CPU 全在等 I/O，sshd / nginx / 宝塔面板全部无响应；
+- 这种状态**不触发 OOM killer**，所以「OOM 免疫」救不了它，只能强制重启；
+- 同样，40G 小盘被 BuildKit 缓存/悬空镜像写满后，磁盘 I/O 也会卡死，表现一样是整机假死。
+
+### 现有三层保护
+
+| 层          | 位置                                                        | 行为                                                                                                                                                                                                                                                                                                                                         |
+| ----------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. 预检     | `bt-deploy.sh --check` / 构建前 `preflight_build_resources` | 磁盘需 ≥ `BUILD_MIN_FREE_GB`（默认 8G）、内存+swap ≥ `BUILD_MIN_AVAIL_MB`（默认 1024M）、部署互斥锁（`/var/lock/oj-deploy.lock`）。不满足**直接中止**，不开始构建                                                                                                                                                                            |
+| 2. 构建守卫 | `scripts/deploy/build-guard.sh`                             | 每 2s 采样 `MemAvailable` 与磁盘。连续 3 次低于 `BUILD_GUARD_MIN_MEM_MB`（默认 256M）→ 先丢页缓存，再**中止构建**（退出码 90，旧镜像保留、站点不受影响）；低于 96M 连续 2 次且 `BUILD_GUARD_RESTART_DOCKER=1` → 重启 docker 终止构建（退出码 91，容器 `restart: always` 自动恢复）。构建以 `nice/ionice` 低优先级运行，面板/SSH 更容易被调度 |
+| 3. 垃圾治理 | `scripts/deploy/disk-hygiene.sh`                            | 构建**前后各回收一次**：悬空镜像、已退出容器、BuildKit 缓存（保留最近 24h 且总量 ≤ `BUILD_CACHE_KEEP_MB`，默认 1536MB）。**不碰数据卷**                                                                                                                                                                                                      |
+
+### 常用命令
+
+```bash
+# 部署前体检（只读，不部署）
+sudo bash scripts/bt-deploy.sh --check
+
+# 单独回收磁盘（40G 小盘建议每周一次）
+sudo bash scripts/deploy/disk-hygiene.sh
+sudo bash scripts/deploy/disk-hygiene.sh --dry-run      # 只看看会删什么
+sudo bash scripts/deploy/disk-hygiene.sh --keep-cache-mb 1024
+
+# 正常升级（默认带守卫 + 自动回收）
+sudo bash scripts/bt-deploy.sh --yes
+
+# 这次想保留完整构建缓存（下次构建更快，但更占磁盘）
+sudo bash scripts/bt-deploy.sh --yes --keep-cache
+
+# 只想重启/改 .env，不重建
+sudo bash scripts/bt-deploy.sh --yes --no-build
+```
+
+### 参数（临时覆盖：`sudo BUILD_MIN_FREE_GB=10 bash scripts/bt-deploy.sh --yes`）
+
+| 变量                         | 默认                      | 作用                                                       |
+| ---------------------------- | ------------------------- | ---------------------------------------------------------- |
+| `BUILD_MIN_FREE_GB`          | 8                         | 构建前最小磁盘可用空间（低于此值直接中止）                 |
+| `BUILD_MIN_AVAIL_MB`         | 1024                      | 构建前最小「可用内存 + swap」                              |
+| `BUILD_GUARD_MIN_MEM_MB`     | 256                       | 构建中可用内存低于此值 → 中止构建                          |
+| `BUILD_GUARD_MIN_DISK_MB`    | 1024                      | 构建中磁盘低于此值 → 中止构建                              |
+| `BUILD_GUARD_MAX_SECONDS`    | 3600                      | 构建超过该时长视为卡住并中止                               |
+| `BUILD_GUARD_RESTART_DOCKER` | 1                         | 内存进入临界区时是否重启 docker 终止构建（0 = 只杀客户端） |
+| `BUILD_CACHE_KEEP_MB`        | 1536                      | BuildKit 缓存保留上限（40G 盘建议 1024~2048）              |
+| `BUILD_GUARD_LOG`            | `/tmp/oj-build-guard.log` | 守卫日志                                                   |
+
+### 40G 小盘的额外建议
+
+1. 每次部署后看一眼 `docker system df`（脚本已自动打印）。
+2. 备份保留天数别设太大：`BACKUP_KEEP_DAYS`（默认 7）与 `BACKUP_KEEP_COUNT`（默认 7）。
+3. `scripts/oj-watchdog.sh` 已在内存/磁盘告急时自愈清理，可与本机制共存；它管「事后清理」，本机制管「事前拦截」。
+4. 长期最优解仍是**在 CI/本地构建镜像、服务器只 `docker pull`**：服务器不再承担构建内存与缓存开销，假死风险从根上消失。
 
 ---
 
