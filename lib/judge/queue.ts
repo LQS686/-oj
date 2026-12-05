@@ -6,6 +6,9 @@ import { logger } from '@/lib/logger'
 import type { ResultState, ComparisonMode } from './types'
 import { getJudgeConfig, registerJudgeQueueRuntimeApplier } from './config'
 import { memoryGateOk } from './memory-gate'
+import { startJudgeHeartbeat } from './heartbeat'
+import { isRedisQueueDriver } from './queue-driver'
+import { enqueueToStream, isQueuedInStream } from './stream-queue'
 
 // 评测任务数据类型
 export interface JudgeJob {
@@ -78,6 +81,8 @@ class JudgeQueue extends EventEmitter {
   private deadJobChecker: NodeJS.Timeout | null = null
   /** 活跃任务 AbortController：超时/取消时真正中止 executeJudge 与选手进程 */
   private abortControllers = new Map<string, AbortController>()
+  /** 活跃任务心跳停止函数：崩溃后其它实例据此判断任务是否还活着 */
+  private heartbeatStops = new Map<string, () => void>()
   /** 精确到点的任务级超时定时器（比周期扫描更及时） */
   private jobTimeoutTimers = new Map<string, NodeJS.Timeout>()
   /** 内存门控触发的延迟重试定时器（防 OOM 连锁；避免内存不足时忙等重试） */
@@ -138,10 +143,21 @@ class JudgeQueue extends EventEmitter {
       this.jobTimeoutTimers.delete(jobId)
     }
     this.abortControllers.delete(jobId)
+    const stopHeartbeat = this.heartbeatStops.get(jobId)
+    if (stopHeartbeat) {
+      this.heartbeatStops.delete(jobId)
+      try {
+        stopHeartbeat()
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   private armJobGuards(job: QueuedJob): AbortSignal {
     this.clearJobGuards(job.id)
+    // 心跳：告诉「恢复逻辑」这个任务还有活着的进程在跑（多实例/滚动更新必需）
+    this.heartbeatStops.set(job.id, startJudgeHeartbeat(job.id))
     const ac = new AbortController()
     this.abortControllers.set(job.id, ac)
     const timeoutMs = this.jobTimeoutMs
@@ -237,6 +253,14 @@ class JudgeQueue extends EventEmitter {
       }
     }
     this.abortControllers.clear()
+    for (const stopHeartbeat of this.heartbeatStops.values()) {
+      try {
+        stopHeartbeat()
+      } catch {
+        /* ignore */
+      }
+    }
+    this.heartbeatStops.clear()
   }
 
   /** 事件驱动调度：有空位且有等待任务时启动，避免 100ms 忙等空转 */
@@ -247,7 +271,22 @@ class JudgeQueue extends EventEmitter {
     void this.processQueue()
   }
 
-  // 添加任务到队列
+  /**
+   * 判断某个提交是否「已在队列中」（内存等待 / 执行中 / 刚完成 / Stream 排队）。
+   * 供 PENDING 重投去重使用：拆分拓扑下本地队列是空的，
+   * 必须再看一眼 Stream 的去重标记，否则巡检会重复投递。
+   */
+  async hasPending(jobId: string): Promise<boolean> {
+    if (this.queue.some((j) => j.id === jobId)) return true
+    if (this.processing.has(jobId)) return true
+    if (this.completed.has(jobId)) return true
+    if (isRedisQueueDriver()) {
+      return isQueuedInStream(jobId)
+    }
+    return false
+  }
+
+  // 添加任务到本地执行队列（worker 进程用；API 进程的内存驱动也用这个）
   async add(data: JudgeJob): Promise<string> {
     const job: QueuedJob = {
       id: data.submissionId,
@@ -478,6 +517,14 @@ registerJudgeQueueRuntimeApplier((patch) => {
 })
 
 // 辅助函数
+/**
+ * 投递一个评测任务（API 侧统一入口）。
+ *
+ * - memory 驱动（默认）：直接进本进程队列，与改造前一致；
+ * - redis 驱动（拆分拓扑）：XADD 到 Redis Stream，由独立 worker 竞争消费。
+ *   worker 进程取到消息后调用 `judgeQueue.add()`（本地队列），不走这里，
+ *   因此不会出现「worker 把任务又投回 Stream」的循环。
+ */
 export async function addJudgeJob(data: JudgeJob): Promise<string> {
   const cfg = getJudgeConfig()
   // 注入当前生效默认值（未显式指定时使用）
@@ -485,6 +532,9 @@ export async function addJudgeJob(data: JudgeJob): Promise<string> {
     ...data,
     extraTimeRatio: data.extraTimeRatio ?? cfg.extraTimeRatio,
     rejudgeTimes: data.rejudgeTimes ?? cfg.rejudgeTimes,
+  }
+  if (isRedisQueueDriver()) {
+    return enqueueToStream(enrichedData)
   }
   return judgeQueue.add(enrichedData)
 }

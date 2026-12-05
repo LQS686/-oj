@@ -116,9 +116,10 @@ export const GET = withApi.public(async (req, ctx) => {
 
 /**
  * PATCH /api/classes/[id]
- * 教师/助教可更新班级信息
+ * 教师/助教可更新班级信息；但「可见性 / 人数上限」属于治理类字段，仅创建人（owner）可改。
+ * 之前 assistant 也能改：助教可以把私有班改成公开、把 maxMembers 提到 10000。
  */
-export const PATCH = withApi.classRole(['owner', 'assistant'], async (req, ctx) => {
+export const PATCH = withApi.classRole(['owner', 'assistant'], async (req, ctx, { membership }) => {
   const { id } = ctx.params
   if (!isObjectId(id)) throw400('INVALID_ID', '无效的班级ID')
 
@@ -130,6 +131,13 @@ export const PATCH = withApi.classRole(['owner', 'assistant'], async (req, ctx) 
     isPublic?: boolean
     maxMembers?: number
   }>(req)
+
+  if (membership.role !== 'owner') {
+    const ownerOnly = (['isPublic', 'maxMembers'] as const).filter((k) => body[k] !== undefined)
+    if (ownerOnly.length > 0) {
+      throw403(`仅班级创建人可修改：${ownerOnly.join(' / ')}`)
+    }
+  }
 
   await updateClass(id, body)
   return ok({ message: '班级信息更新成功' })

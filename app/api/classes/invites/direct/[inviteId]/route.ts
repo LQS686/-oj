@@ -22,7 +22,7 @@ export const GET = withApi.auth(async (_req, ctx, { user }) => {
 
   const result = await getDirectInviteDetail(inviteId, user.id)
   if ('error' in result) {
-    return fail('ERR', result.error, result.code)
+    return fail('INVITE_FAILED', result.error, result.code)
   }
   return ok(result)
 })
@@ -40,7 +40,7 @@ export const PUT = withApi.auth(async (req, ctx, { user }) => {
 
   const result = await respondDirectInvite(inviteId, user.id, action as 'accept' | 'reject')
   if (!result.ok) {
-    return fail('ERR', result.error, result.code)
+    return fail('INVITE_FAILED', result.error, result.code)
   }
 
   // 获取班级和被邀请人信息（用于通知邀请人）

@@ -178,15 +178,21 @@ docker compose logs -f app
 
 ### 评测系统
 
-- 内存队列 (EventEmitter) / BullMQ（可选）
-- Docker / 容器内 `runner.sh` + `dsoj-watch` 沙箱（Linux only；不支持 Windows 宿主评测）
+- **两种队列拓扑**（详见 [docs/JUDGE_QUEUE.md](docs/JUDGE_QUEUE.md)）：
+  - 默认：进程内队列（EventEmitter）+ 单实例 Worker，开箱即用；
+  - 生产推荐：`JUDGE_QUEUE_DRIVER=redis` + 独立 `judge-worker.ts`（Redis Stream 持久队列，ACK 前不丢任务，崩溃任务 60s 后被其它 worker 接管，可 `--scale worker=N`）。
+- 任务存活心跳 + 恢复租约：只把「无心跳且超过宽限期」的中间态判 SE，滚动更新不会误杀正在跑的评测
+- 容器内 `runner.sh` + `dsoj-watch` 资源限制（Linux only；不支持 Windows 宿主评测）
+- **评测沙箱（bwrap，可选/默认自动探测）**：独立 user/pid/net/mount 命名空间、根文件系统只读、**无网络**、源码与 `.env` 不可见、其它题目的测点不可见；`JUDGE_SANDBOX=required` 可在不可用时 fail-closed。详见 [docs/JUDGE_SANDBOX.md](docs/JUDGE_SANDBOX.md)
+  > 未启用沙箱（内核禁止非特权 user namespace / 未装 bubblewrap）时会降级为「仅 ulimit」，启动日志会明确告警，可用 `/api/metrics` 的 `judge_sandbox_enabled` 监控。
 - 标准输出比对 + Special Judge（testlib / 自定义 checker；子进程 env 白名单，不继承 `JWT_SECRET` 等）
 - 静态危险模式告警（最终安全边界由沙箱决定）
 - 默认跑完全部测点（OI 全量）；不因 TLE 跳过剩余点
 
 ## 安全架构
 
-认证、上传、CSRF、限流与评测沙箱均按生产多实例场景加固；细节见下方与 [docs/ROLE_SYSTEM.md](docs/ROLE_SYSTEM.md)。
+认证、上传、CSRF 与限流按生产场景加固；**部署形态目前是单实例**（评测队列与 Socket.IO 都在进程内）。
+多实例需要先把队列换成 Redis 持久队列、并给 Socket.IO 加 Redis adapter。细节见下方与 [docs/ROLE_SYSTEM.md](docs/ROLE_SYSTEM.md)。
 
 ### 角色体系（4 级）
 
@@ -205,7 +211,8 @@ docker compose logs -f app
 - **CSRF** — 双提交 Cookie（`csrf` / `__Host-csrf`）+ `X-CSRF-Token`；`withApi` 对所有写方法强制校验；`GET /api/auth/csrf` 签发；前端 `fetchWithCookie` / `apiClient` 自动携带，跨标签登出清缓存
 - **会话缓存** — `getCachedUser` 进程内 TTL 60s；封禁 / 改密等 `clearAuthUserCache` 时写 Redis 吊销戳，其它实例 L1 命中即失效
 - **文件上传** — 头像分片 Redis 会话 + 魔数校验 + 合并失败清理分片；班级头像拒绝 `javascript:` 等危险 URL
-- **评测隔离** — 选手程序与 SPJ checker 使用白名单 `spawnEnv`，不继承应用环境变量；Docker 路径 drop capabilities / 只读挂载
+- **评测隔离** — 选手程序与 SPJ checker 使用白名单 `spawnEnv`（不继承 `JWT_SECRET` 等）、`ulimit` 资源上限、编译产物与 IO 落在容器内 tmpfs；应用容器 `cap_drop: ALL` + `no-new-privileges`
+- **业务缓存** — `lib/cache.ts` L1 + Redis；删除/清空时经 Redis Pub/Sub 广播失效，避免多实例读到旧值
 - **日志** — `logger` 请求上下文走 AsyncLocalStorage，避免并发请求 `requestId` 串扰
 - **加密** — `crypto.randomBytes` / `randomInt`；生产禁止关闭 Secure Cookie
 
@@ -282,6 +289,19 @@ Route → withApi.public|auth|admin|systemAdmin|classRole
 - **提交规范** — 本环境固定按「WSL 写对象 → Windows 推送」执行，且 WSL 侧 `git add` / `commit` **必须**带 `-c core.autocrlf=true -c core.filemode=false`（否则换行被误判，整个仓库都会被算成改动）；完整命令、原因与自检见 [docs/WSL_DEV.md](docs/WSL_DEV.md)
 
 ## 更新日志
+
+### 2026/12（评测隔离 / 持久队列 / 计数器一致性）
+
+- **评测沙箱（bwrap）** — 可选沙箱层：独立 user/pid/net/mount 命名空间、根文件系统只读、**无网络**、应用源码与 `.env` 不可见、其它题目测点不可见。`JUDGE_SANDBOX=auto|required|none`，默认 `auto`（探测不到就降级为「仅 ulimit」并告警）。详见 [docs/JUDGE_SANDBOX.md](docs/JUDGE_SANDBOX.md)
+- **评测队列拆分** — 新增 Redis Stream 驱动（`JUDGE_QUEUE_DRIVER=redis`）与独立 `judge-worker.ts` 进程、compose `worker` 服务（`--profile split`）。默认仍是内存驱动，行为不变；拆分后任务持久化、worker 崩溃 60s 后被接管。详见 [docs/JUDGE_QUEUE.md](docs/JUDGE_QUEUE.md)
+- **首次 AC 原子化** — 新增 `UserSolved` 唯一索引集合，替代「先 `$inc` 再查是否首次」的两步；并发 AC 只 +1，重测回滚幂等
+- **数据迁移体系** — `migrate.ts`（`_migrations` 记录、幂等、`--status/--dry-run/--reconcile`）+ 首个回填迁移；部署脚本在 `prisma db push` 后自动执行
+- **部署脚本** — `.env` 模板新增 `JUDGE_QUEUE_DRIVER` / `JUDGE_WORKER_ENABLED` / `JUDGE_SANDBOX`；按驱动自动带 `--profile split` 启动；启动后校验 worker 状态；db push 后自动迁移（详见 [docs/BT_DEPLOY.md](docs/BT_DEPLOY.md) 第 16–18 条）
+- **可观测性 / 审计 / 校验** — `/api/health/ready`、`/api/metrics`（含 `judge_sandbox_enabled`、`judge_stream_*`）、`withApi` 管理写操作自动落 `AuditLog`、举报/班级/题单/公告接入 zod
+- **列表页 SSR** — `/contests`、`/training`、`/rank`、`/classes`、`/submissions` 首屏改为服务端取数（客户端视图接收 `initial` 并跳过首屏重复请求），首屏不再先出骨架；筛选/翻页/无限滚动/socket 刷新语义不变
+- **告警 webhook（可选）** — `ALERT_WEBHOOK_URL` 配置后每分钟巡检「沙箱未启用 / Redis 不可用 / 队列积压 / 任务长期未 ACK」，同规则 15 分钟冷却，payload 带 `text` 兼容飞书/Slack
+- **编译期沙箱** — g++ 编译同样在 bwrap 内执行，堵住 `#include "/app/.env"` 把密钥编进编译错误回显的旁路
+- **回归脚本** — `scripts/verify/`：`runtime-smoke.mjs`（22 项）、`split-queue-smoke.mjs`（13 项）、`sandbox-smoke.mjs`（9 项）
 
 ### 2026/10（部署流程复核）
 

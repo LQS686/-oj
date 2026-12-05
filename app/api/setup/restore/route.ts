@@ -11,6 +11,7 @@ import { errorLike, fail } from '@/lib/api/withApi'
 import { getBackupConfig } from '@/lib/backup/config'
 import { uploadBackupToTemp, type BackupUploadResult } from '@/lib/backup/restore-upload'
 import { restoreFromArchive, isDatabaseEmpty } from '@/lib/backup/restore'
+import { acquireRestoreLock } from '@/lib/backup/lock'
 import { guardLargeUploadRequest } from '@/lib/security/csrf'
 import { restoreRateLimiter } from '@/lib/rate-limit'
 import type { NextRequest } from 'next/server'
@@ -42,6 +43,12 @@ export const POST = async (req: Request) => {
     return fail('ALREADY_BOOTSTRAPPED', '站点已初始化，无法通过部署引导页恢复', 403)
   }
 
+  // 与 /api/admin/restore/upload 互斥：同一时刻只允许一个恢复在跑
+  const lock = await acquireRestoreLock()
+  if (!lock) {
+    return fail('RESTORE_IN_PROGRESS', '已有恢复任务正在进行，请稍后再试', 409)
+  }
+
   const cfg = getBackupConfig()
   const maxBytes = cfg.maxSizeMb * 1024 * 1024
 
@@ -49,6 +56,7 @@ export const POST = async (req: Request) => {
   try {
     upload = await uploadBackupToTemp(req, maxBytes)
   } catch (e: unknown) {
+    await lock.release()
     const msg = errorLike(e).message || ''
     if (msg === 'PAYLOAD_TOO_LARGE' || msg === 'PART_TOO_LARGE' || msg === 'FIELD_TOO_LARGE') {
       return fail('FILE_TOO_LARGE', `备份包大小超过 ${cfg.maxSizeMb}MB 限制`, 413)
@@ -57,6 +65,7 @@ export const POST = async (req: Request) => {
   }
   if (upload.fileSize === 0) {
     await upload.cleanup()
+    await lock.release()
     return fail('NO_FILE', '未选择文件', 400)
   }
 
@@ -86,14 +95,27 @@ export const POST = async (req: Request) => {
           const result = await restoreFromArchive({
             filePath: upload.filePath,
             passphrase,
+            // 上传可能持续数分钟，期间管理员可能已完成首次注册：
+            // 强制在第一次 deleteMany 之前复核空库，关闭 TOCTOU 窗口。
+            requireEmptyDatabase: true,
             onProgress: (p) => write(JSON.stringify({ type: 'progress', ...p })),
           })
           write(JSON.stringify({ type: 'done', result }))
         } catch (err) {
-          write(JSON.stringify({ type: 'error', message: errorLike(err).message || '恢复失败' }))
+          const msg = errorLike(err).message || '恢复失败'
+          write(
+            JSON.stringify({
+              type: 'error',
+              message:
+                msg === 'BOOTSTRAP_ALREADY_DONE'
+                  ? '站点已完成初始化，不能再通过部署引导页覆盖恢复'
+                  : msg,
+            })
+          )
         } finally {
-          // 恢复完成（成功/失败）后删除临时文件
+          // 恢复完成（成功/失败）后删除临时文件 + 释放互斥锁
           await upload.cleanup()
+          await lock.release()
           try {
             controller.close()
           } catch {

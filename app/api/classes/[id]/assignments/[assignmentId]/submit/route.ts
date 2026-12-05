@@ -8,7 +8,7 @@
  *   - SUBMIT_TOO_FREQUENT                                → 429
  *   - JUDGE_QUEUE_FAILED                                 → 503
  */
-import { withApi, ok, readJson, throw400, throw403 } from '@/lib/api/withApi'
+import { withApi, ok, readJson, throw400, throw403, throw404 } from '@/lib/api/withApi'
 import { isObjectId } from '@/lib/api/validation'
 import { getCurrentClassMember, submitAssignmentCode } from '@/lib/class/service'
 
@@ -42,7 +42,7 @@ export const POST = withApi.auth(async (req, ctx, { user }) => {
   })
 
   if (!result.ok) {
-    if (result.code === 404) throw400('NOT_FOUND', result.reason || '资源不存在')
+    if (result.code === 404) throw404(result.reason || '资源不存在')
     throw400('SUBMIT_FAILED', result.reason || '提交失败')
   }
 

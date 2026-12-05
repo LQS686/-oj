@@ -58,10 +58,20 @@ export async function listContestSubmissionsPaged(
 
   const sealed = contest ? isContestSealed(contest) : false
 
-  // 与榜单一致：排除管理员角色的旁路测试提交
+  // 与榜单一致：排除管理员角色的旁路测试提交。
+  // Prisma 的 MongoDB 连接器不支持 relation filter（where.user.role），
+  // 改为先取管理员 id 再 notIn —— 管理员数量极少，且 User.role 上有索引。
+  const adminIds = (
+    await prisma.user.findMany({
+      where: { role: { in: ['SYSTEM_ADMIN', 'ADMIN'] } },
+      select: { id: true },
+      take: 500,
+    })
+  ).map((u) => u.id)
+
   const where: Prisma.SubmissionWhereInput = {
     contestId,
-    user: { role: { notIn: ['SYSTEM_ADMIN', 'ADMIN'] } },
+    ...(adminIds.length > 0 ? { userId: { notIn: adminIds } } : {}),
   }
   if (filter.problemId) where.problemId = filter.problemId
 

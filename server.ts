@@ -9,7 +9,9 @@ import './lib/node-als-polyfill'
 import { createServer, IncomingMessage, ServerResponse } from 'http'
 import { parse } from 'url'
 import { join, extname, resolve, relative, isAbsolute, sep } from 'path'
-import { readFile, access } from 'fs/promises'
+import { createReadStream } from 'fs'
+import type { Stats } from 'fs'
+import { stat } from 'fs/promises'
 import { timingSafeEqual } from 'crypto'
 import next from 'next'
 import { initWebSocketServer, closeWebSocket } from './lib/websocket/server'
@@ -22,6 +24,7 @@ import { checkRateLimit, getClientIPFromHeaders } from './lib/rate-limit'
 import jwt from 'jsonwebtoken'
 import { isSecureAuthCookie, readAuthTokenFromCookieHeader } from './lib/auth/cookie'
 import { csrfCookieName } from './lib/security/csrf'
+import { isSameOrigin } from './lib/security/origin'
 import { validateEnvironment } from './lib/env'
 import { formatStartupBanner } from './lib/build-info'
 import { readBodyWithLimit, parseMultipart, extractMultipartBoundary } from './lib/http/multipart'
@@ -48,19 +51,26 @@ function isEpPipeError(err: unknown): boolean {
  * public 目录的静态文件服务只覆盖构建时已存在的文件，
  * 运行时新增的头像文件（由用户上传）不会被服务，导致 404。
  *
- * 本函数在 Next.js handler 之前拦截 /uploads/ 请求，
- * 直接从文件系统读取并返回，绕开 Next.js 的静态文件服务。
+ * 本函数在 Next.js handler 之前拦截 /uploads/ 请求，直接从文件系统流式返回。
+ * 注意：这条路径绕过了 next.config.ts 的 headers()，所以安全头必须在这里自己补齐。
  */
 const STATIC_UPLOADS_DIR = join(process.cwd(), 'public', 'uploads')
 
+/**
+ * 只允许「图片」扩展名。
+ * 刻意不含 .svg：SVG 可内嵌 <script>，同源直出等于一个持久化 XSS。
+ * 上传侧本来就只放行 JPEG/PNG/GIF/WebP（魔数校验），这里做第二道收敛。
+ */
 const MIME_MAP: Record<string, string> = {
   '.webp': 'image/webp',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.gif': 'image/gif',
-  '.svg': 'image/svg+xml',
 }
+
+/** 头像/封面上传后文件名唯一（含随机 id），可放心长缓存；改头像会换 URL */
+const UPLOAD_CACHE_CONTROL = 'public, max-age=86400'
 
 async function serveStaticUpload(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
   const url = req.url || ''
@@ -68,7 +78,14 @@ async function serveStaticUpload(req: IncomingMessage, res: ServerResponse): Pro
 
   // 安全：resolve + relative，禁止目录穿越。
   // 旧实现用 startsWith(base) 会被 /uploads/../uploads_evil/ 绕过。
-  const decoded = decodeURIComponent(url.split('?')[0])
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(url.split('?')[0])
+  } catch {
+    res.statusCode = 400
+    res.end('Bad Request')
+    return true
+  }
   const relativeUrl = decoded.replace(/^\/uploads\/?/, '')
   if (!relativeUrl || relativeUrl.includes('\0')) {
     res.statusCode = 403
@@ -84,8 +101,20 @@ async function serveStaticUpload(req: IncomingMessage, res: ServerResponse): Pro
     return true
   }
 
+  const ext = extname(filePath).toLowerCase()
+  const contentType = MIME_MAP[ext]
+  if (!contentType) {
+    // 非图片扩展名一律 404，避免把 uploads 目录当任意静态站点用
+    res.statusCode = 404
+    res.setHeader('Content-Type', 'text/plain')
+    res.end('Not Found')
+    return true
+  }
+
+  let info: Stats
   try {
-    await access(filePath)
+    info = await stat(filePath)
+    if (!info.isFile()) throw new Error('NOT_A_FILE')
   } catch {
     // 文件不存在，返回 404（不经过 Next.js，减少日志噪音）
     res.statusCode = 404
@@ -94,20 +123,40 @@ async function serveStaticUpload(req: IncomingMessage, res: ServerResponse): Pro
     return true
   }
 
-  const ext = extname(filePath).toLowerCase()
-  const contentType = MIME_MAP[ext] || 'application/octet-stream'
+  const etag = `W/"${info.size.toString(16)}-${info.mtimeMs.toString(16)}"`
+  const lastModified = new Date(info.mtimeMs).toUTCString()
 
-  try {
-    const fileBuffer = await readFile(filePath)
-    res.statusCode = 200
-    res.setHeader('Content-Type', contentType)
-    res.setHeader('Cache-Control', 'public, max-age=86400')
-    res.setHeader('Content-Length', fileBuffer.length)
-    res.end(fileBuffer)
-  } catch {
-    res.statusCode = 500
-    res.end('Internal Server Error')
+  // 条件请求：头像/封面会被反复加载，命中 304 可省掉整包传输
+  if (req.headers['if-none-match'] === etag) {
+    res.statusCode = 304
+    res.setHeader('ETag', etag)
+    res.setHeader('Cache-Control', UPLOAD_CACHE_CONTROL)
+    res.end()
+    return true
   }
+
+  res.statusCode = 200
+  res.setHeader('Content-Type', contentType)
+  res.setHeader('Content-Length', info.size)
+  res.setHeader('Cache-Control', UPLOAD_CACHE_CONTROL)
+  res.setHeader('ETag', etag)
+  res.setHeader('Last-Modified', lastModified)
+  // 绕过 next.config.ts 的 headers()，安全头在此显式补齐
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('Content-Disposition', 'inline')
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-site')
+
+  const stream = createReadStream(filePath)
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.statusCode = 500
+      res.end('Internal Server Error')
+    } else {
+      res.destroy()
+    }
+  })
+  // 流式返回：避免大文件整块进内存（原实现 readFile 会让并发请求堆积堆内存）
+  stream.pipe(res)
   return true
 }
 
@@ -304,27 +353,15 @@ async function getUserFromRawRequest(
   return { id: user.id, role: user.role, tokenVersion: user.tokenVersion }
 }
 
-/** 自定义 server 直通写接口：Origin + CSRF 双提交 */
+/** 自定义 server 直通写接口：Origin + CSRF 双提交（同源判定与 middleware 共用一份实现） */
 function isAllowedOriginRaw(req: IncomingMessage): boolean {
-  const host = req.headers['host']
-  if (!host) return false
-  const origin = req.headers['origin']
-  const referer = req.headers['referer']
-  if (origin) {
-    try {
-      return new URL(origin).host === host
-    } catch {
-      return false
-    }
-  }
-  if (referer) {
-    try {
-      return new URL(referer).host === host
-    } catch {
-      return false
-    }
-  }
-  return false
+  const first = (v: string | string[] | undefined): string | null =>
+    Array.isArray(v) ? (v[0] ?? null) : (v ?? null)
+  return isSameOrigin({
+    host: first(req.headers['host']),
+    origin: first(req.headers['origin']),
+    referer: first(req.headers['referer']),
+  })
 }
 
 function verifyCsrfRaw(req: IncomingMessage): boolean {
@@ -380,8 +417,10 @@ async function handleProblemImportDirect(
     return true
   }
 
-  const user = await getCachedUser(session.id, session.tokenVersion)
-  if (!user || !canAccessAdmin(user)) {
+  // getUserFromRawRequest 内部已调用 getCachedUser（校验 tokenVersion / isBanned），
+  // 不必再查一次——重复调用会多走一次 Redis 吊销戳读取。
+  const user = session
+  if (!canAccessAdmin({ role: user.role })) {
     writeJson(res, 403, { success: false, code: 'FORBIDDEN', error: '需要管理员权限' })
     return true
   }
@@ -605,13 +644,36 @@ app
     initWebSocketServer(httpServer)
     logger.info('WebSocket 服务器初始化完成')
 
-    // WebSocket 初始化后，再启动评测 Worker
-    // 必须 await 确保 Worker 事件监听器在服务器开始接收请求前注册完毕，
-    // 否则首次提交若评测很快完成（如编译错误），completed 事件会因无监听器而丢失，
-    // 导致提交永远停留在 Pending 状态，表现为"评测超时"。
-    logger.info('启动评测 Worker')
-    await import('./lib/judge/init')
-    logger.info('评测 Worker 启动完成')
+    // 评测拓扑校验（只告警不阻断）：拆分配置写错时，日志里要能一眼看出来
+    {
+      const { validateJudgeTopology, getJudgeQueueDriver, isJudgeWorkerEnabled } =
+        await import('./lib/judge/queue-driver')
+      const topology = validateJudgeTopology()
+      for (const warning of topology.warnings) logger.warn(`[judge] ${warning}`)
+      for (const error of topology.errors) logger.error(`[judge] ${error}`)
+
+      if (!isJudgeWorkerEnabled()) {
+        // 拆分拓扑：本进程只做 API，评测由独立 worker 消费 Stream。
+        // 内存驱动下关掉 worker 会让提交永远 PENDING —— 这里显式告警。
+        logger.info('[judge] JUDGE_WORKER_ENABLED=false：本进程不启动评测 Worker', {
+          driver: getJudgeQueueDriver(),
+        })
+      } else {
+        // 必须 await 确保 Worker 事件监听器在服务器开始接收请求前注册完毕，
+        // 否则首次提交若评测很快完成（如编译错误），completed 事件会因无监听器而丢失，
+        // 导致提交永远停留在 Pending 状态，表现为"评测超时"。
+        logger.info('启动评测 Worker', { driver: getJudgeQueueDriver() })
+        await import('./lib/judge/init')
+        logger.info('评测 Worker 启动完成')
+      }
+    }
+
+    // 告警巡检：把「沙箱未启用 / Redis 不可用 / 队列积压」推到 ALERT_WEBHOOK_URL（未配置则跳过）。
+    // 放在拓扑校验之后：无论本进程是否跑 worker，API 进程都应该能告警。
+    {
+      const { startAlertMonitor } = await import('./lib/observability/alerts')
+      startAlertMonitor()
+    }
 
     // 每日自动备份调度器（BACKUP_AUTO_ENABLED=true 时生效；与手动备份共用任务互斥）
     const { startAutoBackupScheduler } = await import('./lib/backup/scheduler')
@@ -689,9 +751,10 @@ app
                 }
               }),
               // 4. 释放评测 Worker 定时器（statsInterval / cleanupInterval）
-              Promise.resolve().then(() => {
+              Promise.resolve().then(async () => {
                 try {
-                  disposeWorker()
+                  // disposeWorker 现在返回 Promise（关停前要把 Stream ACK 冲出去）
+                  await disposeWorker()
                   logger.info('评测 Worker 定时器已清理')
                 } catch (e) {
                   logger.error('清理评测 Worker 定时器失败', e)
@@ -706,6 +769,13 @@ app
                   logger.error('清理内存限流 Store 失败', e)
                 }
               }),
+              // 4c. 停止告警巡检
+              Promise.resolve()
+                .then(async () => {
+                  const { stopAlertMonitor } = await import('./lib/observability/alerts')
+                  stopAlertMonitor()
+                })
+                .catch(() => undefined),
               // 5. 关闭 Redis 连接
               Promise.resolve().then(async () => {
                 try {

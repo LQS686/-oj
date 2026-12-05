@@ -251,14 +251,17 @@ export async function loginUser(input: LoginInput): Promise<LoginResult> {
       throw new LoginError('用户名或密码错误', 'UNAUTHORIZED')
     }
 
-    if (user.isBanned) {
-      throw new LoginError('账号已被封禁', 'FORBIDDEN')
-    }
-
+    // 注意顺序：先校验密码，再暴露「账号已被封禁」。
+    // 反过来的话，任何人拿任意密码都能得到一个 403「账号已被封禁」，
+    // 等于提供了一个免费且可靠的账号存在性 + 封禁状态枚举接口。
     const isPasswordValid = await bcrypt.compare(password, user.password)
     if (!isPasswordValid) {
       await recordLoginFailure(lockKey)
       throw new LoginError('用户名或密码错误', 'UNAUTHORIZED')
+    }
+
+    if (user.isBanned) {
+      throw new LoginError('账号已被封禁', 'FORBIDDEN')
     }
 
     await clearLoginAttempts(lockKey)

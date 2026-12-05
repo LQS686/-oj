@@ -85,6 +85,29 @@ model User {
   @@index([solvedCount])
   @@index([role])
   @@index([previousEmail])
+  // 排行榜：过滤封禁用户 + 按解题数排序
+  @@index([isBanned, solvedCount])
+  // 后台统计：按注册时间排序/计数
+  @@index([createdAt])
+}
+
+// 用户首次 AC 记录
+// 为什么需要：原来的「首次 AC」是「先 $inc 题目 AC 数 → 再查是否还有别的 AC」两步，
+// 并发两条 AC 时会互相看到对方导致「两人都不 +1」（永久少计），崩溃在两步之间也会漂移。
+// 用唯一索引 (userId, problemId) 把「首次通过」变成一次原子插入：
+//   - 插入成功 = 首次 AC（计数器 +1）
+//   - 11000 冲突 = 已通过（不重复计数）
+// 计数器因此变成「唯一事实的副作用」，可由迁移脚本重算对齐。
+model UserSolved {
+  id              String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId          String   @db.ObjectId
+  problemId       String   @db.ObjectId
+  submissionId    String?  @db.ObjectId
+  firstAcceptedAt DateTime @default(now())
+
+  @@unique([userId, problemId])
+  @@index([problemId])
+  @@index([userId, firstAcceptedAt])
 }
 
 // 头像历史记录
@@ -149,6 +172,8 @@ model Problem {
   @@index([difficulty])
   @@index([visibility])
   @@index([authorId])
+  // 按可见性过滤 + 创建时间排序（题库导出/列表），无索引时排序会超 32MB 限制
+  @@index([visibility, createdAt])
 }
 
 // 测试用例
@@ -204,6 +229,12 @@ model Submission {
   @@index([problemId, status])
   @@index([userId, submittedAt])
   @@index([userId, status])
+  // 作业维度反查：assignment-stats 的 `in` 查询与 assignment-direct 的 updateMany 都靠它
+  @@index([assignmentSubmissionId])
+  // 全站状态统计 + 时间排序：两个单列索引无法同时满足，会退化成内存排序
+  @@index([status, submittedAt])
+  // 封榜期间只看本人：contestId + userId + 时间排序
+  @@index([contestId, userId, submittedAt])
 }
 
 // 竞赛模型
@@ -250,6 +281,9 @@ model ContestProblem {
   score      Int      @default(100)
 
   @@index([contestId])
+  // 竞赛内按题目反查（提交校验 / 题目清理 / 题解归属）
+  @@index([contestId, problemId])
+  @@index([problemId])
 }
 
 // 竞赛参与者
@@ -335,6 +369,8 @@ model ClassAssignment {
   problemProgress ClassAssignmentProblemProgress[]
 
   @@index([classId])
+  // 班级内按创建时间排序分页（作业列表的默认排序）
+  @@index([classId, createdAt])
 }
 
 // 班级作业题目关联（orderIndex 用于作业内题目排序）

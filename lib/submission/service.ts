@@ -24,6 +24,7 @@ import { parseComparisonMode } from '@/lib/judge/types'
 import { mapTestCasesMeta, TESTCASE_META_SELECT } from '@/lib/judge/testcase-loader'
 import { canAccessAdmin } from '@/lib/permissions'
 import { assertCanAccessProblem } from '@/lib/problem/access'
+import { unmarkUserSolved } from '@/lib/user/solved-registry'
 import { CacheKeys } from '@/lib/constants/cache-keys'
 import { clearRankingCache } from '@/lib/ranking/service'
 import { sanitizeAvatarUrl } from '@/lib/user/avatar-url'
@@ -483,13 +484,13 @@ export async function rejudgeSubmission(submissionId: string) {
     cache.deleteByPrefix(CacheKeys.problem.statusCounts(submission.problemId))
     cache.deleteByPrefix(CacheKeys.problem.stats(submission.problemId))
 
+    // 只有当这条提交是「该用户在该题上的唯一 AC」时才回滚解题事实；
+    // 若用户还有别的 AC，UserSolved 行必须保留，否则会把已通过的题算回未通过。
     wasOnlyAc = await isFirstAccepted(submission.problemId, submission.userId, submission.id)
     if (wasOnlyAc) {
-      await prisma.user.updateMany({
-        where: { id: submission.userId, solvedCount: { gt: 0 } },
-        data: { solvedCount: { decrement: 1 } },
-      })
-      clearRankingCache()
+      // 删行由注册表统一处理（内部负责 solvedCount -1）；行不存在时返回 false，避免重复扣减
+      wasOnlyAc = await unmarkUserSolved(submission.userId, submission.problemId)
+      if (wasOnlyAc) clearRankingCache()
     }
   } else if (wasAccepted) {
     // 封榜中：计数未计入全局，无需回滚；但题目状态/统计缓存仍须失效，避免展示旧数据

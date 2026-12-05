@@ -80,8 +80,11 @@ export function ProfileSection({
 
       <div className="space-y-4 pt-2 border-t border-border">
         <div>
-          <label className="block text-label text-foreground mb-1.5">用户名</label>
+          <label htmlFor="profile-username" className="block text-label text-foreground mb-1.5">
+            用户名
+          </label>
           <input
+            id="profile-username"
             type="text"
             value={user?.username || ''}
             disabled
@@ -92,12 +95,15 @@ export function ProfileSection({
 
         <div>
           <div className="flex items-center justify-between mb-1.5">
-            <label className="text-label text-foreground">昵称</label>
+            <label htmlFor="profile-nickname" className="text-label text-foreground">
+              昵称
+            </label>
             <span className="text-xs text-muted-foreground tabular-nums">
               {formData.nickname.length}/32
             </span>
           </div>
           <input
+            id="profile-nickname"
             type="text"
             value={formData.nickname}
             onChange={(e) => onFormDataChange({ ...formData, nickname: e.target.value })}
@@ -109,12 +115,15 @@ export function ProfileSection({
 
         <div>
           <div className="flex items-center justify-between mb-1.5">
-            <label className="text-label text-foreground">个人简介</label>
+            <label htmlFor="profile-bio" className="text-label text-foreground">
+              个人简介
+            </label>
             <span className="text-xs text-muted-foreground tabular-nums">
               {formData.bio.length}/500
             </span>
           </div>
           <textarea
+            id="profile-bio"
             rows={4}
             value={formData.bio}
             onChange={(e) => onFormDataChange({ ...formData, bio: e.target.value })}

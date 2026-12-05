@@ -1,0 +1,578 @@
+'use client'
+
+import { useState, useEffect, useCallback, useRef, Suspense } from 'react'
+import { useDeferredEffect } from '@/hooks/useDeferredEffect'
+import Link from 'next/link'
+import { Users, Plus, Calendar, TrendingUp, Globe, Lock, FileText } from 'lucide-react'
+import { useUser } from '@/contexts/UserContext'
+import { fetchWithCookie } from '@/lib/api/base'
+import { logger } from '@/lib/logger'
+import { useRouter, useSearchParams } from 'next/navigation'
+import { canCreateClass } from '@/lib/permissions'
+import { formatDate } from '@/lib/utils'
+import CreateClassModal from '@/components/class/CreateClassModal'
+import {
+  EducationalPageShell,
+  ListEmptyState,
+  LIST_GRID_CLASS,
+  LIST_GRID_SKELETON_CLASS,
+  LIST_GRID_CARD_META_ROW,
+  LIST_GRID_CARD_TITLE,
+  LIST_GRID_CARD_MIDDLE,
+  LIST_GRID_CARD_FOOTER,
+  listGridCardLinkClass,
+  useDialog,
+  RouteSuspenseFallback,
+  Modal,
+  ListToolbar,
+  ListToolbarTabs,
+  Pagination,
+} from '@/components/common'
+import { loginPathFromLocation } from '@/lib/navigation'
+
+interface Class {
+  id: string
+  name: string
+  description: string
+  avatar: string
+  isPublic: boolean
+  memberCount: number
+  maxMembers: number
+  createdAt: string
+  members?: Array<{ userId: string; [key: string]: unknown }>
+  stats?: {
+    memberCount: number
+    problemCount: number
+    assignmentCount: number
+    noteCount: number
+  }
+}
+
+export interface ClassesInitialData {
+  classes: Class[]
+  totalPages: number
+  /** 首屏使用的筛选：登录用户看「我的班级」，未登录看公开班级 */
+  showMyClasses: boolean
+  /** 服务端是否成功取到首屏数据；false 时客户端自己请求 */
+  loaded: boolean
+}
+
+function ClassesPageContent({ initial }: { initial: ClassesInitialData }) {
+  const { user } = useUser()
+  const router = useRouter()
+  const searchParams = useSearchParams()
+  const [classes, setClasses] = useState<Class[]>(initial.classes)
+  const [loading, setLoading] = useState(!initial.loaded)
+  const [initialLoading, setInitialLoading] = useState(!initial.loaded)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [showMyClasses, setShowMyClasses] = useState(initial.showMyClasses)
+  const [page, setPage] = useState(1)
+  const [totalPages, setTotalPages] = useState(Math.max(1, initial.totalPages))
+  const [showClassModal, setShowClassModal] = useState(false)
+  const [createClassOpen, setCreateClassOpen] = useState(false)
+  const [selectedClass, setSelectedClass] = useState<Class | null>(null)
+  const searchTimeoutRef = useRef<NodeJS.Timeout | null>(null)
+  const didInitialFetchRef = useRef(false)
+  const skipInitialFetchRef = useRef(initial.loaded)
+  const [canCreate, setCanCreate] = useState(false)
+
+  useDeferredEffect(() => {
+    if (!user) {
+      setCanCreate(false)
+      return
+    }
+    setCanCreate(canCreateClass(user))
+  }, [user])
+
+  useDeferredEffect(() => {
+    if (searchParams.get('create') === '1' && user && canCreate) {
+      setCreateClassOpen(true)
+      router.replace('/classes', { scroll: false })
+    }
+  }, [searchParams, user, router, canCreate])
+
+  const fetchClasses = useCallback(
+    async (isInitial = false) => {
+      try {
+        if (isInitial) {
+          setInitialLoading(true)
+        } else {
+          setLoading(true)
+        }
+        const params = new URLSearchParams({
+          page: page.toString(),
+          pageSize: '24',
+        })
+
+        if (searchQuery) params.append('search', searchQuery)
+        if (showMyClasses) params.append('myClasses', 'true')
+
+        const headers: Record<string, string> = {}
+
+        const response = await fetchWithCookie(`/api/classes?${params}`, { headers })
+        const data = await response.json()
+
+        if (data.success) {
+          setClasses(data.data.classes || [])
+          setTotalPages(data.data.totalPages || 1)
+        } else {
+          setClasses([])
+          setTotalPages(1)
+        }
+      } catch (error) {
+        logger.error('获取班级列表失败', error)
+        setClasses([])
+        setTotalPages(1)
+      } finally {
+        setLoading(false)
+        setInitialLoading(false)
+      }
+    },
+    [page, searchQuery, showMyClasses]
+  )
+
+  useEffect(() => {
+    // 首屏数据由服务端提供时，跳过挂载后的第一次请求（筛选/翻页仍走下面逻辑）
+    if (skipInitialFetchRef.current) {
+      skipInitialFetchRef.current = false
+      didInitialFetchRef.current = true
+      return
+    }
+    // 首屏立即拉取；仅搜索/翻页等后续变化走 300ms 防抖
+    if (!didInitialFetchRef.current) {
+      didInitialFetchRef.current = true
+      void fetchClasses(true)
+      return
+    }
+    if (searchTimeoutRef.current) {
+      clearTimeout(searchTimeoutRef.current)
+    }
+
+    searchTimeoutRef.current = setTimeout(() => {
+      fetchClasses()
+    }, 300)
+
+    return () => {
+      if (searchTimeoutRef.current) {
+        clearTimeout(searchTimeoutRef.current)
+      }
+    }
+  }, [fetchClasses])
+
+  const handleClassClick = async (classData: Class) => {
+    if (!user) {
+      try {
+        const response = await fetchWithCookie(`/api/classes/${classData.id}`)
+        const data = await response.json()
+
+        if (data.success) {
+          setSelectedClass({
+            ...classData,
+            members: data.data.members || [],
+            stats: data.data.stats || {
+              memberCount: classData.memberCount,
+              problemCount: 0,
+              assignmentCount: 0,
+              noteCount: 0,
+            },
+          })
+          setShowClassModal(true)
+        }
+      } catch (error) {
+        logger.error('获取班级信息失败', error)
+      }
+      return
+    }
+
+    try {
+      const response = await fetchWithCookie(`/api/classes/${classData.id}`)
+      const data = await response.json()
+
+      if (data.success) {
+        const isMember = data.data.members.some((m: { userId: string }) => m.userId === user.id)
+
+        if (isMember) {
+          router.push(`/classes/${classData.id}`)
+        } else {
+          setSelectedClass({
+            ...classData,
+            members: data.data.members || [],
+            stats: data.data.stats || {
+              memberCount: classData.memberCount,
+              problemCount: 0,
+              assignmentCount: 0,
+              noteCount: 0,
+            },
+          })
+          setShowClassModal(true)
+        }
+      }
+    } catch (error) {
+      logger.error('获取班级信息失败', error)
+    }
+  }
+
+  return (
+    <>
+      <EducationalPageShell
+        title="班级"
+        icon={Users}
+        actions={
+          user && canCreate ? (
+            <button
+              type="button"
+              onClick={() => setCreateClassOpen(true)}
+              className="btn btn-primary"
+            >
+              <Plus className="w-5 h-5" />
+              创建班级
+            </button>
+          ) : undefined
+        }
+        toolbar={
+          <ListToolbar
+            search={{
+              value: searchQuery,
+              onChange: setSearchQuery,
+              placeholder: '搜索班级名称或描述...',
+            }}
+            trailing={
+              user ? (
+                <ListToolbarTabs
+                  ariaLabel="班级范围"
+                  value={showMyClasses ? 'mine' : 'all'}
+                  onChange={(key) => {
+                    setShowMyClasses(key === 'mine')
+                    setPage(1)
+                  }}
+                  items={[
+                    { key: 'mine', label: '我的班级' },
+                    { key: 'all', label: '所有班级' },
+                  ]}
+                />
+              ) : undefined
+            }
+          />
+        }
+      >
+        {initialLoading ? (
+          <div className={LIST_GRID_SKELETON_CLASS}>
+            {Array.from({ length: 6 }).map((_, i) => (
+              <div key={i} className="card p-4 border border-border animate-pulse h-[9.5rem]">
+                <div className="flex items-center gap-3 mb-3">
+                  <div className="w-10 h-10 rounded-lg bg-muted" />
+                  <div className="flex-1">
+                    <div className="h-4 w-2/3 rounded bg-muted mb-2" />
+                    <div className="h-3 w-1/2 rounded bg-muted" />
+                  </div>
+                </div>
+                <div className="h-3 w-full rounded bg-muted mb-2" />
+                <div className="h-3 w-3/4 rounded bg-muted" />
+              </div>
+            ))}
+          </div>
+        ) : classes.length === 0 ? (
+          <ListEmptyState
+            icon={Users}
+            title={showMyClasses ? '你还没有加入任何班级' : '暂无班级'}
+            description={showMyClasses ? '加入一个班级开始协作学习吧' : '成为第一个创建班级的人'}
+            action={
+              user && !showMyClasses && canCreate ? (
+                <button
+                  type="button"
+                  onClick={() => setCreateClassOpen(true)}
+                  className="btn-primary btn btn-sm"
+                >
+                  <Plus className="w-4 h-4" />
+                  创建班级
+                </button>
+              ) : undefined
+            }
+          />
+        ) : (
+          <div className="animate-fadeIn">
+            {loading && (
+              <div className="flex justify-center py-4 mb-4">
+                <div className="w-6 h-6 border-2 border-primary/30 border-t-primary rounded-full animate-spin"></div>
+              </div>
+            )}
+            <div className={LIST_GRID_CLASS}>
+              {classes.map((classData) => (
+                <ClassCard
+                  key={classData.id}
+                  classData={classData}
+                  onClassClick={handleClassClick}
+                />
+              ))}
+            </div>
+
+            {totalPages > 1 && (
+              <div className="flex justify-center">
+                <Pagination page={page} totalPages={totalPages} onChange={setPage} />
+              </div>
+            )}
+          </div>
+        )}
+      </EducationalPageShell>
+
+      {showClassModal && selectedClass && (
+        <ClassDetailModal
+          classData={selectedClass}
+          onClose={() => setShowClassModal(false)}
+          user={user}
+          router={router}
+        />
+      )}
+      <CreateClassModal
+        open={createClassOpen}
+        onClose={() => setCreateClassOpen(false)}
+        onCreated={() => void fetchClasses()}
+      />
+    </>
+  )
+}
+
+export default function ClassesView({ initial }: { initial: ClassesInitialData }) {
+  return (
+    <Suspense fallback={<RouteSuspenseFallback label="加载班级中..." />}>
+      <ClassesPageContent initial={initial} />
+    </Suspense>
+  )
+}
+
+function ClassDetailModal({
+  classData,
+  onClose,
+  user,
+  router,
+}: {
+  classData: Class
+  onClose: () => void
+  user: { id: string } | null | undefined
+  router: { push: (href: string) => void }
+}) {
+  const dialog = useDialog()
+  const [message, setMessage] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [success, setSuccess] = useState(false)
+
+  const handleJoinClass = async () => {
+    if (!user) {
+      router.push(loginPathFromLocation())
+      return
+    }
+
+    if (!message.trim()) {
+      await dialog.alert({ tone: 'warning', message: '请填写申请理由' })
+      return
+    }
+
+    try {
+      setLoading(true)
+      const response = await fetchWithCookie(`/api/classes/${classData.id}/requests`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ message }),
+      })
+
+      const data = await response.json()
+
+      if (data.success) {
+        setSuccess(true)
+        setTimeout(() => {
+          setSuccess(false)
+          onClose()
+        }, 2000)
+      } else {
+        await dialog.alert({ tone: 'error', message: data.error || '提交申请失败' })
+      }
+    } catch (error) {
+      logger.error('提交申请失败', error)
+      await dialog.alert({ tone: 'error', message: '网络错误' })
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="班级详情"
+      size="lg"
+      closeOnOverlayClick={!loading}
+      closeOnEsc={!loading}
+      footer={
+        <div className="flex justify-end w-full">
+          <button onClick={onClose} disabled={loading} className="btn btn-outline">
+            关闭
+          </button>
+        </div>
+      }
+    >
+      <div className="space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-start gap-4">
+          {classData.avatar ? (
+            <img
+              src={classData.avatar}
+              alt={classData.name}
+              className="w-20 h-20 rounded-full object-cover ring-2 ring-primary/20"
+            />
+          ) : (
+            <div className="w-20 h-20 rounded-full bg-primary flex items-center justify-center shadow-lg">
+              <Users className="w-10 h-10 text-primary-foreground" />
+            </div>
+          )}
+          <div className="flex-1">
+            <h2 className="text-2xl font-bold text-foreground mb-2">{classData.name}</h2>
+            <p className="text-muted-foreground mb-3">{classData.description || '暂无描述'}</p>
+            <div className="flex flex-wrap gap-3 text-sm text-muted-foreground">
+              <div className="flex items-center gap-1.5">
+                <Users className="w-4 h-4 text-primary-light" />
+                <span>
+                  {classData.stats?.memberCount || 0} / {classData.maxMembers} 成员
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Calendar className="w-4 h-4 text-primary-light" />
+                <span>{formatDate(classData.createdAt)}</span>
+              </div>
+              {classData.isPublic ? (
+                <span className="tag tag-success flex items-center gap-1">
+                  <Globe className="w-3 h-3" />
+                  公开
+                </span>
+              ) : (
+                <span className="tag tag-warning flex items-center gap-1">
+                  <Lock className="w-3 h-3" />
+                  私有
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div className="card-static p-4 text-center">
+            <div className="text-2xl font-bold text-primary-light">
+              {classData.stats?.memberCount || 0}
+            </div>
+            <div className="text-sm text-muted-foreground">成员数</div>
+          </div>
+          <div className="card-static p-4 text-center">
+            <div className="text-2xl font-bold text-secondary-light">
+              {classData.stats?.problemCount || 0}
+            </div>
+            <div className="text-sm text-muted-foreground">作业题目</div>
+          </div>
+          <div className="card-static p-4 text-center">
+            <div className="text-2xl font-bold text-accent-light">
+              {classData.stats?.assignmentCount || 0}
+            </div>
+            <div className="text-sm text-muted-foreground">作业数</div>
+          </div>
+          <div className="card-static p-4 text-center">
+            <div className="text-2xl font-bold text-error">{classData.stats?.noteCount || 0}</div>
+            <div className="text-sm text-muted-foreground">笔记数</div>
+          </div>
+        </div>
+
+        {success ? (
+          <div className="card-static p-5 text-center border border-secondary/30 bg-secondary/5">
+            <div className="w-12 h-12 rounded-full bg-secondary/20 flex items-center justify-center mx-auto mb-4">
+              <TrendingUp className="w-6 h-6 text-secondary-light" />
+            </div>
+            <div className="text-secondary-light font-semibold mb-2">申请已提交</div>
+            <p className="text-muted-foreground">请等待管理员审批，2秒后自动关闭...</p>
+          </div>
+        ) : (
+          <div className="card-static p-5">
+            <h4 className="font-semibold text-foreground mb-4">申请加入班级</h4>
+            <div className="mb-4">
+              <label className="block text-label text-foreground mb-2">申请理由</label>
+              <textarea
+                value={message}
+                onChange={(e) => setMessage(e.target.value)}
+                placeholder="请简要说明您申请加入班级的理由..."
+                maxLength={500}
+                className="input min-h-[120px] resize-none"
+                rows={4}
+              />
+              <div className="flex justify-between items-center mt-2">
+                <p className="text-xs text-muted-foreground">请填写申请理由，以便管理员审核</p>
+                <span className="text-xs text-muted-foreground">{message.length}/500</span>
+              </div>
+            </div>
+            <button onClick={handleJoinClass} disabled={loading} className="btn btn-primary w-full">
+              {loading ? (
+                <>
+                  <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"></div>
+                  提交申请中...
+                </>
+              ) : (
+                '申请加入班级'
+              )}
+            </button>
+          </div>
+        )}
+      </div>
+    </Modal>
+  )
+}
+
+function ClassCard({
+  classData,
+  onClassClick,
+}: {
+  classData: Class
+  onClassClick: (classData: Class) => void
+}) {
+  return (
+    <Link
+      href={`/classes/${classData.id}`}
+      onClick={(e) => {
+        e.preventDefault()
+        onClassClick(classData)
+      }}
+      className={listGridCardLinkClass('cursor-pointer')}
+    >
+      <div className={LIST_GRID_CARD_META_ROW}>
+        {classData.avatar ? (
+          <img
+            src={classData.avatar}
+            alt={classData.name}
+            className="w-8 h-8 rounded-full object-cover ring-2 ring-primary/20 shrink-0"
+          />
+        ) : (
+          <div className="w-8 h-8 rounded-full bg-primary flex items-center justify-center shrink-0">
+            <Users className="w-4 h-4 text-primary-foreground" />
+          </div>
+        )}
+        {classData.isPublic ? (
+          <Globe className="w-4 h-4 text-secondary shrink-0" aria-label="公开" />
+        ) : (
+          <Lock className="w-4 h-4 text-accent shrink-0" aria-label="私密" />
+        )}
+      </div>
+      <div className={LIST_GRID_CARD_MIDDLE}>
+        <h3 className={LIST_GRID_CARD_TITLE}>{classData.name}</h3>
+      </div>
+      <div className={`space-y-1 overflow-hidden ${LIST_GRID_CARD_FOOTER}`}>
+        <span className="flex items-center gap-1.5">
+          <Users className="w-3.5 h-3.5 shrink-0" />
+          {classData.memberCount}/{classData.maxMembers} 成员
+        </span>
+        <span className="flex items-center gap-1.5">
+          <FileText className="w-3.5 h-3.5 shrink-0" />
+          {classData.stats?.assignmentCount ?? 0} 作业
+        </span>
+        <span className="flex items-center gap-1.5">
+          <Calendar className="w-3.5 h-3.5 shrink-0" />
+          {formatDate(classData.createdAt)}
+        </span>
+      </div>
+    </Link>
+  )
+}

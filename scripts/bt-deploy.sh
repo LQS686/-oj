@@ -870,6 +870,11 @@ JUDGE_REJUDGE_TIMES=1
 JUDGE_MAX_CONCURRENT=1
 JUDGE_CASE_CONCURRENCY=3
 JUDGE_LARGE_CASE_CONCURRENCY=3
+# 评测拓扑：memory = 单容器内跑评测（默认）；redis = 拆出独立 worker（compose --profile split）
+JUDGE_QUEUE_DRIVER=memory
+JUDGE_WORKER_ENABLED=true
+# 评测沙箱：auto 自动探测 bwrap（不可用则降级为仅 ulimit 并告警）；required 不可用则报错
+JUDGE_SANDBOX=auto
 MONGO_WIREDTIGER_CACHE_GB=0.5
 LOG_LEVEL=info
 MONGO_ROOT_USER=admin
@@ -937,6 +942,10 @@ else
   env_ensure JUDGE_MAX_CONCURRENT 1
   env_ensure JUDGE_CASE_CONCURRENCY 3
   env_ensure JUDGE_LARGE_CASE_CONCURRENCY 3
+  # 评测拓扑与沙箱（新增）：默认与旧版本行为一致（单容器 + 自动探测沙箱）
+  env_ensure JUDGE_QUEUE_DRIVER memory
+  env_ensure JUDGE_WORKER_ENABLED true
+  env_ensure JUDGE_SANDBOX auto
   env_ensure MONGO_WIREDTIGER_CACHE_GB 0.5
   env_ensure APP_HOST_BIND 127.0.0.1
   env_ensure APP_HOST_PORT 3000
@@ -957,6 +966,14 @@ else
 #BACKUP_AUTO_HOUR=3
 #BACKUP_AUTO_MINUTE=0
 #BACKUP_AUTO_PASSPHRASE='
+
+  env_append_optional_block "ALERT_WEBHOOK_URL" '# ===== 可选：告警 webhook（新增） =====
+# 配置后每分钟巡检：评测沙箱未启用 / Redis 不可用 / 队列积压 / 任务长期未 ACK
+# payload 带 text 字段，兼容飞书 / Slack 文本消息；内网地址允许（自建接收端）
+#ALERT_WEBHOOK_URL=
+#ALERT_COOLDOWN_MS=900000
+#ALERT_LAG_THRESHOLD=50
+#ALERT_PENDING_THRESHOLD=20'
 
   if [[ -z "$(env_get JWT_SECRET || true)" ]]; then
     env_set JWT_SECRET "$(rand_secret)"
@@ -1206,6 +1223,18 @@ if timeout 60 compose run --rm --no-deps app test -x "$PRISMA_BIN" >/dev/null 2>
   # </dev/null：阻断 prisma 交互提示读取终端（宝塔 Web 终端会卡死），非交互失败即告警
   if timeout 300 compose run --rm --no-deps app "$PRISMA_BIN" db push --skip-generate </dev/null; then
     info "数据库结构已同步（集合/索引与 prisma/schema.prisma 对齐）"
+    # 数据迁移：db push 只同步集合/索引，不回填数据（如 UserSolved 回填、计数器重算）。
+    # migrate.ts 自带 _migrations 记录，重复执行是幂等的；失败不阻断启动（仅告警）。
+    step "执行数据迁移（migrate.ts，启动前）"
+    if timeout 600 compose run --rm --no-deps app \
+      npx tsx --conditions=react-server migrate.ts </dev/null; then
+      info "数据迁移已完成（或无需执行）"
+    else
+      warn "数据迁移执行失败：应用仍会启动，但计数器/新集合可能与历史数据不一致"
+      echo "  可单独重试: $(compose_cli) run --rm --no-deps app npx tsx --conditions=react-server migrate.ts"
+      echo "  只看状态:   $(compose_cli) run --rm --no-deps app npx tsx --conditions=react-server migrate.ts --status"
+      echo "  对账报告:   $(compose_cli) run --rm --no-deps app npx tsx --conditions=react-server migrate.ts --reconcile"
+    fi
   else
     warn "prisma db push 未成功（常见原因：历史重复数据阻止创建唯一索引，或存在破坏性 schema 变更）"
     echo "  应用仍会启动；请先备份数据并修复数据/索引后手动重试："
@@ -1217,7 +1246,18 @@ else
   echo "  请执行: sudo bash scripts/bt-deploy.sh （不带 --no-build，重建镜像后可自动同步）"
 fi
 
-compose up -d
+# ============================================================
+# 5.6 启动（按评测拓扑决定是否带 split profile）
+# ============================================================
+# JUDGE_QUEUE_DRIVER=redis 时 worker 服务在 compose 的 split profile 内，
+# 不带 --profile split 只会启动 app/mongo/redis，提交会一直停在 PENDING。
+JUDGE_DRIVER="$(env_get JUDGE_QUEUE_DRIVER || echo memory)"
+if [[ "$JUDGE_DRIVER" == "redis" ]]; then
+  info "JUDGE_QUEUE_DRIVER=redis：同时启动独立评测 worker（compose profile: split）"
+  compose --profile split up -d
+else
+  compose up -d
+fi
 
 # ============================================================
 # 6. 等待健康检查
@@ -1257,6 +1297,25 @@ echo ""
 if [[ "$ready" -ne 1 ]]; then
   dump_failure
   exit 1
+fi
+
+# 评测拓扑自检：拆分拓扑下 worker 必须真的在跑，否则提交会一直 PENDING
+if [[ "$(env_get JUDGE_QUEUE_DRIVER || true)" == "redis" ]]; then
+  worker_state="$(service_health worker)"
+  if [[ "$worker_state" == "healthy" || "$worker_state" == "running" ]]; then
+    info "评测 worker 运行中（${worker_state}）"
+  else
+    warn "评测 worker 未正常运行（state=${worker_state}）：提交会一直停在 PENDING"
+    echo "  查看日志: $(compose_cli) logs --tail=100 worker"
+    echo "  确认启动时带了 --profile split（SCRIPT 已按 .env 自动处理）"
+  fi
+fi
+
+# 沙箱自检提示：单容器拓扑下 app 容器默认 seccomp 通常会阻止 bwrap 创建命名空间
+if [[ "$(env_get JUDGE_SANDBOX || true)" == "required" ]] \
+   && [[ "$(env_get JUDGE_QUEUE_DRIVER || true)" != "redis" ]]; then
+  warn "JUDGE_SANDBOX=required 但当前是单容器拓扑：app 容器默认 seccomp 可能阻止 bwrap，评测会直接失败"
+  echo "  建议改用拆分拓扑：JUDGE_QUEUE_DRIVER=redis + JUDGE_WORKER_ENABLED=false（worker 服务已放开 seccomp）"
 fi
 
 # 修复评测卷属主（幂等）：卷首次挂载时目录属主为 root，评测进程（nextjs uid=1001）

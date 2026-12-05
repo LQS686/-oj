@@ -5,6 +5,7 @@
  */
 import { withApi, ok, readJson, readQuery, throw400, throw403, throw404 } from '@/lib/api/withApi'
 import { isObjectId } from '@/lib/api/validation'
+import { classNoteCreateSchema, type ClassNoteCreateInput } from '@/lib/schemas/class'
 import {
   getClassById,
   getCurrentClassMember,
@@ -58,21 +59,11 @@ export const POST = withApi.classRole(
       throw403('当前账号无创建笔记权限')
     }
 
-    const body = await readJson<{
-      title?: string
-      content?: string
-      category?: string
-      tags?: string[]
-    }>(req)
-    if (!body.title || !body.content) throw400('MISSING_FIELDS', '请提供标题和内容')
-    // A-P2-4：长度上限（与公告/题解一致：标题 200、内容 50000）
-    // 非空断言与下方 createClassNoteSimple 传参的既有写法一致（throw400 调用不触发类型收窄）
-    if (body.title!.length > 200) throw400('TITLE_TOO_LONG', '笔记标题不能超过 200 字')
-    if (body.content!.length > 50_000) throw400('CONTENT_TOO_LONG', '笔记内容不能超过 50000 字')
+    const body = await readJson<ClassNoteCreateInput>(req, classNoteCreateSchema)
 
     const created = await createClassNoteSimple(id, user.id, {
-      title: body.title!,
-      content: body.content!,
+      title: body.title,
+      content: body.content,
       category: body.category,
       tags: body.tags,
     })

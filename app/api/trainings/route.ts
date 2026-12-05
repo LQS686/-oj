@@ -15,7 +15,7 @@ import {
 } from '@/lib/api/withApi'
 import { createTrainingWithProblems, listPublicTrainingsAdvanced } from '@/lib/training/service'
 import { toInt } from '@/lib/api/validation'
-import type { TrainingCategoryType } from '@/lib/training/types'
+import { trainingCreateSchema, type TrainingCreateBody } from '@/lib/schemas/training'
 import { canAccessAdmin } from '@/lib/permissions'
 
 export const GET = withApi.public(async (req) => {
@@ -59,21 +59,10 @@ export const POST = withApi.auth(async (req, _ctx, { user }) => {
     throw403('仅管理员可创建题单')
   }
 
-  const body = await readJson<{
-    title: string
-    description: string
-    difficulty?: string
-    categoryType?: TrainingCategoryType
-    isPublic?: boolean
-    status?: string
-    isRecommended?: boolean
-    categoryId?: string
-    tags?: string[]
-    cover?: string
-    problemIds?: string[]
-  }>(req)
+  // schema：类型/长度/枚举在入口收敛（title 传数字等直接 400）
+  const body = await readJson<TrainingCreateBody>(req, trainingCreateSchema)
 
-  if (!body.title || !body.description) {
+  if (!body.description) {
     throw400('VALIDATION', '缺少必要参数（title/description）')
   }
 

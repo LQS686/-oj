@@ -1,13 +1,31 @@
 import { NextResponse } from 'next/server'
 import type { NextRequest } from 'next/server'
-import { checkRateLimit, getClientIP } from '@/lib/rate-limit'
+import { checkDualRateLimit, getClientIP } from '@/lib/rate-limit'
+import { apiRoutePattern } from '@/lib/http/route-pattern'
 import { getUserFromRequest } from '@/lib/auth'
 import { canAccessAdmin, isSystemAdmin, isSystemAdminOnlyPath } from '@/lib/permissions'
+import { isSameOrigin } from '@/lib/security/origin'
 import crypto from 'crypto'
 import { logger } from '@/lib/logger'
 
 // 写操作方法集合：需进行 CSRF Origin/Referer 校验
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+/**
+ * IP 全站总量桶：任何来源对整个 API 面的总速率。
+ * 用来兜住「路径枚举绕过路由桶」——原实现按真实 pathname 分桶，
+ * /api/problems/1、/2、/3… 各得 100/min，等于没有限流。
+ *
+ * 默认 1200/min（约 20 rps）而不是 300：
+ * 校园/机房经常整个班共用一个出口 IP，几百人在考试时同时请求是很正常的，
+ * 门槛设太低会把真实用户一起挡住。可用 RATE_LIMIT_IP_PER_MIN 覆盖。
+ */
+const GLOBAL_RATE_LIMIT = (() => {
+  const raw = process.env.RATE_LIMIT_IP_PER_MIN
+  const n = raw ? parseInt(raw, 10) : NaN
+  const maxRequests = Number.isFinite(n) && n > 0 ? n : 1200
+  return { maxRequests, windowMs: 60000 }
+})()
 
 const API_RATE_LIMITS: Record<string, { maxRequests: number; windowMs: number }> = {
   '/api/auth/login': { maxRequests: 10, windowMs: 60000 },
@@ -50,45 +68,29 @@ function findRateLimitConfig(pathname: string): { maxRequests: number; windowMs:
 
 /**
  * CSRF 防护：写操作必须同源，且禁止「无 Origin 也无 Referer」的模糊放行。
+ * 具体判定收敛在 lib/security/origin.ts（与 server.ts / guardLargeUploadRequest 共用一份）。
  */
 function isAllowedOrigin(request: NextRequest): boolean {
   if (!WRITE_METHODS.has(request.method.toUpperCase())) {
     return true
   }
-
-  const host = request.headers.get('host')
-  if (!host) return false
-
-  const origin = request.headers.get('origin')
-  const referer = request.headers.get('referer')
-
-  if (origin) {
-    try {
-      return new URL(origin).host === host
-    } catch {
-      return false
-    }
-  }
-
-  if (referer) {
-    try {
-      return new URL(referer).host === host
-    } catch {
-      return false
-    }
-  }
-
-  // 无 Origin/Referer 的写请求一律拒绝
-  return false
+  return isSameOrigin({
+    host: request.headers.get('host'),
+    origin: request.headers.get('origin'),
+    referer: request.headers.get('referer'),
+  })
 }
 
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl
 
-  // P1 修复：注入 requestId，便于全链路日志追踪
+  // P1 修复：注入 requestId，便于全链路日志追踪。
+  // 只接受 [A-Za-z0-9._-]{1,128} 的客户端值（防日志注入 + 防超长），否则自行生成。
   const incomingRequestId = request.headers.get('x-request-id')
   const requestId =
-    incomingRequestId && incomingRequestId.length <= 128 ? incomingRequestId : crypto.randomUUID()
+    incomingRequestId && /^[A-Za-z0-9._-]{1,128}$/.test(incomingRequestId)
+      ? incomingRequestId
+      : crypto.randomUUID()
   logger.setContext({ requestId })
 
   // 部署引导：空库（尚无任何用户）时，除 /setup、/register、/login 与 API 外，
@@ -152,7 +154,12 @@ export async function middleware(request: NextRequest) {
       redirect.headers.set('x-request-id', requestId)
       return redirect
     }
-    return NextResponse.next()
+    // 放行：同样把 requestId 写回请求头，供页面/服务端组件读取
+    const adminHeaders = new Headers(request.headers)
+    adminHeaders.set('x-request-id', requestId)
+    const adminResponse = NextResponse.next({ request: { headers: adminHeaders } })
+    adminResponse.headers.set('x-request-id', requestId)
+    return adminResponse
   }
 
   if (pathname.startsWith('/api/')) {
@@ -179,7 +186,10 @@ export async function middleware(request: NextRequest) {
       }
     }
 
-    const baseConfig = findRateLimitConfig(pathname)
+    // 路由模板归一：/api/problems/<ObjectId> 与 /api/problems/123 归一到同一模板。
+    // 不做归一的话每个 id 都是独立计数桶，默认 100/min 会被路径枚举线性放大。
+    const routePattern = apiRoutePattern(pathname)
+    const baseConfig = findRateLimitConfig(routePattern)
 
     const ip = getClientIP(request)
     // unknown IP（无任何可信 IP 头，且 socket 也未提供）：不使用共享桶。
@@ -187,13 +197,20 @@ export async function middleware(request: NextRequest) {
     // 生产走 nginx 追加 X-Forwarded-For，正常用户必有真实 IP；真正 unknown 的
     // 请求仅受 withApi 业务层限流（login/register/forgot/submissions 等）兜底。
     const isUnknown = ip === 'unknown'
-    const rateKey = isUnknown ? `mw:unknown:${crypto.randomUUID()}` : `mw:${ip}:${pathname}`
+    const identity = isUnknown ? `unknown:${crypto.randomUUID()}` : ip
 
-    const result = await checkRateLimit(rateKey, {
-      maxRequests: baseConfig.maxRequests,
-      windowMs: baseConfig.windowMs,
-      keyPrefix: 'middleware',
-    })
+    // 双桶：路由模板桶（防单接口刷）+ IP 全站桶（防路径枚举绕过）。
+    // Redis 路径下由 Lua 脚本一次往返完成两个桶的计数。
+    const result = await checkDualRateLimit(
+      `${identity}:${routePattern}`,
+      { maxRequests: baseConfig.maxRequests, windowMs: baseConfig.windowMs, keyPrefix: 'mw' },
+      `${identity}:__all`,
+      {
+        maxRequests: GLOBAL_RATE_LIMIT.maxRequests,
+        windowMs: GLOBAL_RATE_LIMIT.windowMs,
+        keyPrefix: 'mw',
+      }
+    )
 
     if (!result.success) {
       return new NextResponse(
@@ -202,6 +219,7 @@ export async function middleware(request: NextRequest) {
           error: '请求过于频繁，请稍后再试',
           retryAfter: result.retryAfter,
           code: 'RATE_LIMITED',
+          scope: result.scope,
         }),
         {
           status: 429,
@@ -210,14 +228,20 @@ export async function middleware(request: NextRequest) {
             'Retry-After': String(result.retryAfter || 60),
             'X-RateLimit-Limit': String(result.limit),
             'X-RateLimit-Remaining': String(result.remaining),
+            'X-RateLimit-Scope': result.scope,
           },
         }
       )
     }
   }
 
-  // P1 修复：把 requestId 注入响应头，便于客户端在浏览器 DevTools Network 面板追溯
-  const response = NextResponse.next()
+  // 把 requestId 同时写回「请求头」与「响应头」：
+  //   - 响应头：浏览器 DevTools 可直接看到；
+  //   - 请求头：withApi 用 request.headers.get('x-request-id') 读它，不写回则永远 undefined，
+  //     日志里的 requestId 也就无法把 middleware 与路由处理器串起来。
+  const requestHeaders = new Headers(request.headers)
+  requestHeaders.set('x-request-id', requestId)
+  const response = NextResponse.next({ request: { headers: requestHeaders } })
   response.headers.set('x-request-id', requestId)
   return response
 }

@@ -3,9 +3,9 @@
  *
  * POST 鉴权：创建举报（含频率限制，防刷举报）
  */
-import { withApi, ok, fail, readJson, throw400 } from '@/lib/api/withApi'
+import { withApi, ok, fail, readJson } from '@/lib/api/withApi'
 import { createReport } from '@/lib/report/service'
-import { isObjectId } from '@/lib/api/validation'
+import { reportCreateSchema, type ReportCreateInput } from '@/lib/schemas/report'
 import { logger } from '@/lib/logger'
 
 export const POST = withApi.auth(async (req, _ctx, { user }) => {
@@ -20,19 +20,8 @@ export const POST = withApi.auth(async (req, _ctx, { user }) => {
     return fail('RATE_LIMITED', '举报提交过于频繁，请稍后再试', 429)
   }
 
-  const body = await readJson<{
-    targetType: string
-    targetId: string
-    reason: string
-    detail?: string
-  }>(req)
-
-  if (!body.targetType) throw400('VALIDATION', '缺少举报类型')
-  if (!body.targetId) throw400('VALIDATION', '缺少举报对象')
-  if (!body.reason) throw400('VALIDATION', '缺少举报原因')
-  if (!isObjectId(body.targetId)) {
-    throw400('INVALID_ID', '无效的目标ID')
-  }
+  // 入口用 zod 收敛类型与长度：detail 传数字/对象时不再穿透到服务层触发 TypeError
+  const body = await readJson<ReportCreateInput>(req, reportCreateSchema)
 
   try {
     const report = await createReport(

@@ -53,6 +53,20 @@ async function bootJudgeSystem() {
     )
   }
 
+  // 启动时解析一次评测沙箱：探测 bwrap + 自检（失败会告警或按 required 抛错）。
+  // 放在 worker 接收任务之前，避免「第一题跑完才发现没沙箱」。
+  try {
+    const { resolveSandbox } = await import('./sandbox')
+    const required = (process.env.JUDGE_SANDBOX || '').trim().toLowerCase() === 'required'
+    const mode = resolveSandbox(required)
+    logger.info(`评测沙箱模式：${mode}`)
+  } catch (e) {
+    logger.error('评测沙箱不可用（JUDGE_SANDBOX=required）', {
+      error: e instanceof Error ? e.message : String(e),
+    })
+    throw e
+  }
+
   await import('./worker')
   logger.info('评测系统已初始化')
 }

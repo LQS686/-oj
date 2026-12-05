@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'child_process'
 import { writeFile, unlink, open as fsOpen } from 'fs/promises'
 import { existsSync, mkdirSync, readFileSync, statSync } from 'fs'
-import { join } from 'path'
+import { join, dirname } from 'path'
 import * as crypto from 'crypto'
 import { constants as osConstants } from 'os'
 import { logger } from '@/lib/logger'
@@ -9,6 +9,7 @@ import type { ExecuteArtifacts, ExecuteOptions, ExecuteResult } from './executor
 import { computeExtraTime, readMemFileKB, readTimeFileMs, readTimeFilePair } from './process-stats'
 import { shouldForceUlimitV } from './compiler'
 import { getJudgeConfig } from './config'
+import { buildSandboxedInvocation } from './sandbox'
 
 /** 输出硬上限 256 MiB（防止恶意无限刷盘撑爆磁盘/堆） */
 export const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024 * 1024
@@ -26,6 +27,9 @@ const ERROR_PREVIEW_BYTES = 8 * 1024
  * 避免「2.99s TLE」粒度矛盾（内核在 3.0s 边界杀 → tick 测到 2.99s）。
  */
 const CPU_KILL_BUFFER_MS = 200
+
+/** 沙箱降级只提示一次，避免每道题刷日志 */
+let sandboxWarned = false
 
 /**
  * 根据标准答案大小计算 OLE 上限：
@@ -322,15 +326,7 @@ export async function executeCode(options: ExecuteOptions): Promise<ExecuteResul
       throw new Error(`非法的 command 路径: ${runInfo.command}`)
     }
 
-    const command = 'bash'
-    const args = [
-      runnerPath,
-      String(safeMem),
-      String(safeCpu),
-      String(safeStackMb),
-      commandPath,
-      ...runInfo.args,
-    ]
+    // 具体的命令组装交给沙箱层：bwrap 可用时包一层命名空间，否则原样 spawn
     // 禁止继承应用环境：选手程序可读 process.env / getenv，会泄露 JWT_SECRET 等
     const spawnEnv: NodeJS.ProcessEnv = {
       PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
@@ -354,13 +350,48 @@ export async function executeCode(options: ExecuteOptions): Promise<ExecuteResul
       spawnEnv.DSOJ_FORCE_ULIMIT_V = '1'
     }
 
-    logger.debug(`执行命令`, { command, args, extraTime, hardTimeoutMs })
+    // 沙箱：bwrap 可用时把 runner.sh + 选手程序装进独立命名空间
+    // （无网络、/app 源码与 .env 不可见、根只读、独立 PID）。不可用则退回旧行为。
+    const sandboxPlan = buildSandboxedInvocation({
+      runnerPath,
+      watchBinPath: join(dirname(runnerPath), 'dsoj-watch'),
+      watchSrcPath: join(dirname(runnerPath), 'dsoj-watch.c'),
+      workDir: tempDir,
+      // 大测点可能直接复用 data/testdata 里已落盘的文件（不复制进 temp），需只读暴露
+      readOnlyDirs: [join(process.cwd(), 'data', 'testdata')],
+      inner: {
+        command: 'bash',
+        args: [
+          runnerPath,
+          String(safeMem),
+          String(safeCpu),
+          String(safeStackMb),
+          commandPath,
+          ...runInfo.args,
+        ],
+      },
+      env: spawnEnv,
+    })
+    if (!sandboxPlan.sandboxed && !sandboxWarned) {
+      sandboxWarned = true
+      logger.warn(
+        '[judge] 本次评测未启用沙箱（仅 ulimit）：选手程序可读应用文件与网络。生产建议安装 bubblewrap 或设 JUDGE_SANDBOX=required'
+      )
+    }
 
-    const childProcess = spawn(command, args, {
+    logger.debug(`执行命令`, {
+      command: sandboxPlan.command,
+      args: sandboxPlan.args,
+      sandboxed: sandboxPlan.sandboxed,
+      extraTime,
+      hardTimeoutMs,
+    })
+
+    const childProcess = spawn(sandboxPlan.command, sandboxPlan.args, {
       cwd: tempDir,
       stdio: 'ignore',
       detached: false,
-      env: spawnEnv,
+      env: sandboxPlan.env,
     })
 
     const maxMemoryBytes = memoryLimit * 1024 * 1024

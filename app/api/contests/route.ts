@@ -36,7 +36,7 @@ export const GET = withApi.public(async (req) => {
 
 // POST /api/contests - 创建竞赛
 export const POST = withApi.auth(async (req, _ctx, { user }) => {
-  if (!canManageContent(user)) throw throw403('无权限创建竞赛')
+  if (!canManageContent(user)) throw403('无权限创建竞赛')
 
   const body = await readJson<{
     title: string

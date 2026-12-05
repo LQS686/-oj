@@ -18,6 +18,7 @@ import {
 } from '@/lib/training/service'
 import { canViewTraining, loadTrainingAccess } from '@/lib/training/access'
 import { isObjectId } from '@/lib/api/validation'
+import { trainingUpdateSchema, type TrainingUpdateBody } from '@/lib/schemas/training'
 import { prisma } from '@/lib/prisma'
 import { canAccessAdmin, canManageContent } from '@/lib/permissions'
 
@@ -57,18 +58,8 @@ export const PUT = withApi.auth(async (req, ctx, { user }) => {
     throw403('无权限编辑训练计划')
   }
 
-  const body = await readJson<{
-    title?: string
-    description?: string
-    difficulty?: string | null
-    categoryType?: 'official' | 'contest' | null
-    isPublic?: boolean
-    status?: string
-    isRecommended?: boolean
-    categoryId?: string
-    tags?: string[]
-    cover?: string
-  }>(req)
+  // schema 校验：类型/长度/枚举在入口收敛，非法输入 400 而不是穿透到 Prisma 变 500
+  const body = await readJson<TrainingUpdateBody>(req, trainingUpdateSchema)
 
   if (!canAccessAdmin(user)) {
     delete body.categoryType

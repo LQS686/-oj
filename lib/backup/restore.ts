@@ -10,7 +10,7 @@
 import 'server-only'
 import { createWriteStream, createReadStream } from 'fs'
 import { stat, rm } from 'fs/promises'
-import { join, dirname } from 'path'
+import { join, dirname, relative, isAbsolute } from 'path'
 import { Readable } from 'stream'
 import { createInterface } from 'readline'
 import zlib from 'zlib'
@@ -33,7 +33,11 @@ export interface RestoreResult {
   collectionsRestored: string[]
   totalDocs: number
   uploadsRestored: number
-  secrets?: BackupSecrets
+  /**
+   * 备份包内包含的系统密钥「键名」（如 JWT_SECRET）。
+   * 刻意只返回键名、不返回值：接口会把 result 原样流给浏览器。
+   */
+  restoredSecretKeys?: string[]
   warnings: string[]
   snapshotFileName?: string
 }
@@ -45,13 +49,20 @@ interface RestoreOptions {
   filePath?: string
   /** 备份内含密钥时所需的恢复口令 */
   passphrase?: string
+  /**
+   * 仅允许在空库上恢复（/setup 部署引导路径）。
+   * 调用方在「开始接收上传体之前」已经判过一次空库，但大包上传可能持续数分钟，
+   * 期间管理员完成首次注册就会形成 TOCTOU：上传方继续发送即可覆盖已初始化的站点。
+   * 打开该开关后，会在第一次 deleteMany 之前再复核一次，彻底关掉这个窗口。
+   */
+  requireEmptyDatabase?: boolean
   onProgress?: (p: RestoreProgress) => void
 }
 
 const CHUNK = 2000
 
 export async function restoreFromArchive(opts: RestoreOptions): Promise<RestoreResult> {
-  const { buffer, filePath, passphrase } = opts
+  const { buffer, filePath, passphrase, requireEmptyDatabase } = opts
   const progress = opts.onProgress ?? (() => undefined)
   const warnings: string[] = []
   const collectionsRestored: string[] = []
@@ -99,8 +110,25 @@ export async function restoreFromArchive(opts: RestoreOptions): Promise<RestoreR
     }
   }
 
+  /**
+   * 破坏性写入前的门控：/setup 路径要求「此刻仍是空库」。
+   * 只在第一次真正 deleteMany 之前检查一次（后续集合共享同一判断结果），
+   * 把「检查 → 上传 → 覆盖」之间数分钟的空窗压缩到毫秒级。
+   */
+  let bootstrapChecked = false
+  const ensureStillBootstrapSafe = async (): Promise<void> => {
+    if (!requireEmptyDatabase || bootstrapChecked) return
+    bootstrapChecked = true
+    const empty = await isDatabaseEmpty()
+    if (!empty) {
+      throw new Error('BOOTSTRAP_ALREADY_DONE')
+    }
+    progress({ stage: 'import', pct: 30, message: '空库校验通过，开始写入数据...' })
+  }
+
   const importCollection = async (name: string, stream: NodeJS.ReadableStream): Promise<number> => {
     if (!validated) throw new Error('备份包结构无效：集合数据出现在 metadata 之前')
+    await ensureStillBootstrapSafe()
     const coll = db.collection(name)
     await coll.deleteMany({})
     const rl = createInterface({ input: stream, crlfDelay: Infinity })
@@ -128,8 +156,11 @@ export async function restoreFromArchive(opts: RestoreOptions): Promise<RestoreR
     }
     const uploadsBase = join(process.cwd(), 'public', 'uploads')
     const target = join(uploadsBase, safe)
-    // 二次兜底：确认解压目标仍在 uploadsBase 之内
-    if (!target.startsWith(uploadsBase + '/')) {
+    // 二次兜底：确认解压目标仍在 uploadsBase 之内。
+    // 必须用 path.relative 判断：Windows 下 join 产出反斜杠，
+    // `target.startsWith(base + '/')` 恒为 false，会把所有 uploads 静默跳过且仍报成功。
+    const relToBase = relative(uploadsBase, target)
+    if (relToBase.startsWith('..') || isAbsolute(relToBase)) {
       warnings.push('跳过越界路径：' + relPath)
       stream.resume()
       return
@@ -276,10 +307,20 @@ export async function restoreFromArchive(opts: RestoreOptions): Promise<RestoreR
   }
 
   // 密钥解密（若有）
+  // 只回报「包里带了哪些密钥」，绝不把明文塞进 result：
+  // result 会被 /api/setup/restore 与 /api/admin/restore/upload 原样流给浏览器，
+  // 回传值等于把 JWT_SECRET / ENCRYPTION_KEY 直接送到 DevTools / 前端日志里。
   if (collectedSecrets.cipher) {
     progress({ stage: 'done', pct: 94, message: '正在校验恢复口令...' })
-    result.secrets =
+    const decrypted =
       prevalidatedSecrets ?? decryptSecrets(collectedSecrets.cipher, passphrase ?? '')
+    const keys: string[] = []
+    if (decrypted.jwtSecret) keys.push('JWT_SECRET')
+    if (decrypted.encryptionKey) keys.push('ENCRYPTION_KEY')
+    result.restoredSecretKeys = keys
+    warnings.push(
+      `备份包含系统密钥（${keys.join(' / ')}），出于安全未通过接口返回。请在服务端 .env 中手动填写，否则用户需重新登录、加密设置项需重填。`
+    )
   }
 
   result.ok = true

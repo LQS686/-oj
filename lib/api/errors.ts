@@ -37,21 +37,29 @@ export function errorLike(err: unknown): {
   return {}
 }
 
-export const throw400 = (code: string, msg: string): never => {
+/**
+ * 统一的「抛出并返回 never」helper。
+ *
+ * 必须以 function 声明（而不是 `const f = (): never => ...`）导出：
+ * TypeScript 的控制流分析只会把「函数声明形式的 never 返回函数」当作终止语句，
+ * 否则调用方写 `if (!user) throw401()` 之后，`user` 仍被视为可空，
+ * 只能退化成 `throw throw401()` 这种别扭写法。
+ */
+export function throw400(code: string, msg: string): never {
   throw new ApiError(code, msg, 400)
 }
-export const throw401 = (msg = '未登录'): never => {
+export function throw401(msg = '未登录'): never {
   throw new ApiError('UNAUTHORIZED', msg, 401)
 }
-export const throw403 = (msg = '权限不足'): never => {
+export function throw403(msg = '权限不足'): never {
   throw new ApiError('FORBIDDEN', msg, 403)
 }
-export const throw404 = (msg = '资源不存在'): never => {
+export function throw404(msg = '资源不存在'): never {
   throw new ApiError('NOT_FOUND', msg, 404)
 }
-export const throw409 = (msg: string): never => {
+export function throw409(msg: string): never {
   throw new ApiError('CONFLICT', msg, 409)
 }
-export const throw500 = (msg = '服务器错误'): never => {
+export function throw500(msg = '服务器错误'): never {
   throw new ApiError('INTERNAL', msg, 500)
 }

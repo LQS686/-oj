@@ -3,6 +3,7 @@ import 'server-only'
 import type Redis from 'ioredis'
 import { logger } from './logger'
 import { isRedisConfigured } from './redis'
+import { waitForRedisReady } from './redis-ready'
 
 export interface CacheOptions {
   ttl?: number // 缓存过期时间（毫秒）
@@ -11,6 +12,28 @@ export interface CacheOptions {
 
 const MAX_CACHE_SIZE = 10000
 const REDIS_KEY_PREFIX = 'appcache:'
+
+/**
+ * 跨实例 L1 失效广播频道。
+ *
+ * 背景：L1（进程内 Map）在 `cache.delete` 时只会清掉本进程的副本；
+ * 多实例部署下，其它实例会继续用旧值直到 TTL 到期（`problem:byId` 60s、
+ * `contest:rank` 15s、默认 5 分钟），表现为「改了题面，别人刷新还是旧的」。
+ *
+ * 方案：删除/清空时向 Redis 发一条失效消息，各实例订阅后清理自己的 L1。
+ * 失败（Redis 不可用/订阅未就绪）时静默忽略，退化为原有的「等 TTL」行为。
+ */
+const INVALIDATE_CHANNEL = 'dsoj:cache:invalidate'
+
+interface InvalidateMessage {
+  op: 'del' | 'prefix' | 'clear'
+  key?: string
+}
+
+/** 前缀匹配规则（内存存储与 Redis SCAN 曾经语义不同，这里统一为「前缀 + ':' 或完全相等」） */
+function matchesPrefix(key: string, prefix: string): boolean {
+  return key === prefix || key.startsWith(prefix + ':')
+}
 
 /** Redis JSON 标记：避免 Date 被 toJSON 成裸 ISO 字符串后无法还原 */
 const DATE_TAG = '__dsoj_date__'
@@ -56,6 +79,9 @@ class Cache {
   private inflight: Map<string, Promise<unknown>> = new Map()
   private redis: Redis | null = null
   private redisInit: Promise<boolean> | null = null
+  /** 失效广播订阅连接（必须独立于命令连接：订阅模式下不能执行普通命令） */
+  private subscriber: Redis | null = null
+  private subscriberInit: Promise<void> | null = null
   /** 连接不可用时的退避截止时间：避免每个请求都重新探测 Redis */
   private redisRetryAt = 0
 
@@ -78,6 +104,14 @@ class Cache {
       clearInterval(this.cleanupInterval)
       this.cleanupInterval = null as unknown as NodeJS.Timeout
     }
+    if (this.subscriber) {
+      try {
+        this.subscriber.disconnect()
+      } catch {
+        /* ignore */
+      }
+      this.subscriber = null
+    }
     this.storage.clear()
     this.inflight.clear()
   }
@@ -96,12 +130,15 @@ class Cache {
       try {
         const { getRedisClient } = await import('./redis')
         const client = getRedisClient()
-        // 未就绪时直接降级，不等待连接（离线队列已关闭，ping 也会立即失败）
-        if (client.status !== 'ready') {
+        // 冷启动时连接可能还没建立：先主动 connect 并给一小段宽限，再决定是否降级，
+        // 否则前几秒的缓存只写 L1、且失效广播发不出去。
+        if (!(await waitForRedisReady(client))) {
           this.redisRetryAt = Date.now() + 3000
           return false
         }
         this.redis = client
+        // 首次连通后建立失效广播订阅（失败不影响缓存主链路）
+        void this.ensureSubscriber()
         return true
       } catch (error) {
         this.redisRetryAt = Date.now() + 3000
@@ -120,6 +157,81 @@ class Cache {
 
   private redisKey(key: string): string {
     return `${REDIS_KEY_PREFIX}${key}`
+  }
+
+  /** 建立 L1 失效广播订阅（幂等；失败静默降级） */
+  private async ensureSubscriber(): Promise<void> {
+    if (this.subscriber || !this.redis) return
+    if (this.subscriberInit) return this.subscriberInit
+
+    this.subscriberInit = (async () => {
+      try {
+        const sub = this.redis!.duplicate()
+        // 必须挂 error 监听：ioredis 在无监听时会抛未捕获的 'error' 事件导致进程退出
+        sub.on('error', (error) => {
+          logger.warn('[cache] 失效订阅连接异常', {
+            error: error instanceof Error ? error.message : String(error),
+          })
+        })
+        // duplicate() 得到的是全新连接（status=wait）。若不等它就绪直接 subscribe，
+        // 会因 enableOfflineQueue=false 抛 "Stream isn't writeable" 并被 catch 吞掉——
+        // 结果是「订阅从未建立」，跨实例失效静默失效（单机测试看不出来，多实例才暴露）。
+        if (!(await waitForRedisReady(sub))) {
+          throw new Error(`subscriber status=${sub.status}`)
+        }
+        await sub.subscribe(INVALIDATE_CHANNEL)
+        sub.on('message', (_channel, payload) => {
+          try {
+            this.applyInvalidation(JSON.parse(payload) as InvalidateMessage)
+          } catch {
+            /* 消息损坏忽略 */
+          }
+        })
+        this.subscriber = sub
+        logger.info('[cache] 已订阅跨实例失效频道', { channel: INVALIDATE_CHANNEL })
+      } catch (error) {
+        logger.warn('[cache] 建立失效订阅失败，跨实例失效将退化为 TTL 到期', {
+          error: error instanceof Error ? error.message : String(error),
+        })
+      } finally {
+        this.subscriberInit = null
+      }
+    })()
+
+    return this.subscriberInit
+  }
+
+  /** 本进程收到失效消息：只清 L1，不再广播（避免风暴） */
+  private applyInvalidation(msg: InvalidateMessage): void {
+    if (msg.op === 'clear') {
+      this.storage.clear()
+      this.inflight.clear()
+      return
+    }
+    if (!msg.key) return
+    if (msg.op === 'del') {
+      this.storage.delete(msg.key)
+      this.inflight.delete(msg.key)
+      return
+    }
+    for (const key of this.storage.keys()) {
+      if (matchesPrefix(key, msg.key)) this.storage.delete(key)
+    }
+    for (const key of this.inflight.keys()) {
+      if (matchesPrefix(key, msg.key)) this.inflight.delete(key)
+    }
+  }
+
+  /** 广播失效消息（失败静默：不影响本地已完成的失效） */
+  private async publishInvalidation(msg: InvalidateMessage): Promise<void> {
+    if (!(await this.ensureRedis()) || !this.redis) return
+    try {
+      await this.redis.publish(INVALIDATE_CHANNEL, JSON.stringify(msg))
+    } catch (error) {
+      logger.warn('[cache] 广播失效消息失败', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
   }
 
   /**
@@ -242,6 +354,7 @@ class Cache {
     this.storage.delete(key)
     this.inflight.delete(key)
     void this.deleteRedis(key)
+    void this.publishInvalidation({ op: 'del', key })
   }
 
   private async deleteRedis(key: string) {
@@ -261,17 +374,17 @@ class Cache {
    */
   deleteByPrefix(prefix: string): number {
     let count = 0
-    const match = (key: string) => key.startsWith(prefix + ':') || key === prefix
     for (const key of this.storage.keys()) {
-      if (match(key)) {
+      if (matchesPrefix(key, prefix)) {
         this.storage.delete(key)
         count++
       }
     }
     for (const key of this.inflight.keys()) {
-      if (match(key)) this.inflight.delete(key)
+      if (matchesPrefix(key, prefix)) this.inflight.delete(key)
     }
     void this.deleteRedisByPrefix(prefix)
+    void this.publishInvalidation({ op: 'prefix', key: prefix })
     return count
   }
 
@@ -298,6 +411,7 @@ class Cache {
     this.storage.clear()
     this.inflight.clear()
     void this.clearRedisAll()
+    void this.publishInvalidation({ op: 'clear' })
   }
 
   private async clearRedisAll() {

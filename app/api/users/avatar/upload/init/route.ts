@@ -23,18 +23,22 @@ export const POST = withApi.auth(async (req, _ctx, { user }) => {
   const body = await readJson<{ filename?: string; fileSize?: number }>(req)
   const { filename, fileSize } = body
 
-  if (!filename || !fileSize) {
+  if (typeof filename !== 'string' || !filename || typeof fileSize !== 'number') {
     throw400('INVALID_REQUEST', 'Invalid request')
   }
-
-  if (fileSize! > 5 * 1024 * 1024) {
-    throw400('FILE_TOO_LARGE', 'File too large (Max 5MB)')
+  // 上限 5MB；同时必须为正数——原实现只判断 `!fileSize`，负数能绕过（-1 是 truthy）
+  if (!Number.isFinite(fileSize) || fileSize < 1 || fileSize > 5 * 1024 * 1024) {
+    throw400('INVALID_FILE_SIZE', '文件大小须在 1 字节 - 5MB 之间')
+  }
+  // 文件名只用于展示/落盘，长度收敛，避免超长字符串进入注册表与日志
+  if (filename.length > 255) {
+    throw400('INVALID_FILENAME', '文件名过长')
   }
 
   const uploadId = await registerAvatarUpload({
     userId: user.id,
-    filename: filename!,
-    fileSize: fileSize!,
+    filename,
+    fileSize,
   })
 
   return ok({

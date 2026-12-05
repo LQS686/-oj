@@ -108,7 +108,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       echo "==> apt mirror: $mirror"; \
       if apt-get update \
          && apt-get install -y --no-install-recommends \
-              bash coreutils python3 g++ gcc libasan8 libubsan1 wget curl ca-certificates xz-utils; then \
+              bash coreutils python3 g++ gcc libasan8 libubsan1 wget curl ca-certificates xz-utils bubblewrap; then \
         installed=1; \
         break; \
       fi; \
@@ -128,6 +128,10 @@ RUN groupadd --system --gid 1001 nodejs && \
     useradd --system --uid 1001 --gid nodejs --home-dir /app --shell /bin/bash nextjs
 
 # 复制 standalone 产物（Next.js 构建输出 + 追踪到的依赖）
+# 注意：下方 `npm ci --omit=dev` 会清空并重装 node_modules，standalone 里那份被整体丢弃；
+# 这里真正需要的是 standalone 携带的 `.next/server` 等构建产物。
+# 若要省掉这份冗余依赖树，可改用 esbuild 预编译 server.ts 并直接 `node server.js`
+# （见 docs/OPTIMIZATION.md），当前保持现状以确保自定义 server + tsx 的启动路径不变。
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 COPY --from=builder --chown=nextjs:nodejs /app/public ./public
@@ -137,6 +141,10 @@ COPY --from=builder --chown=nextjs:nodejs /app/package*.json ./
 # 这一步是必须的：server.ts 用 tsx 启动，不在 Next.js 构建图里，
 # 默认 standalone 不会包含它，必须显式 COPY。
 COPY --from=builder --chown=nextjs:nodejs /app/server.ts ./
+# 独立评测 worker 入口（拆分拓扑：docker-compose 的 worker 服务用它启动）
+COPY --from=builder --chown=nextjs:nodejs /app/judge-worker.ts ./
+# 数据迁移入口（部署脚本在 prisma db push 之后执行：npx tsx --conditions=react-server migrate.ts）
+COPY --from=builder --chown=nextjs:nodejs /app/migrate.ts ./
 COPY --from=builder --chown=nextjs:nodejs /app/lib ./lib
 COPY --from=builder --chown=nextjs:nodejs /app/prisma ./prisma
 # tsx 在运行时按 tsconfig.json 解析 @/* 路径别名；tsconfig.server.json 继承它
@@ -191,6 +199,12 @@ RUN cc -O2 -o /app/lib/judge/dsoj-watch /app/lib/judge/dsoj-watch.c && \
 USER nextjs
 
 EXPOSE 3000
+
+# 镜像级健康检查：compose 里也有一份（针对 /healthcheck-static），
+# 这里补上是为了让 k8s / 裸 docker run 等不经过 compose 的场景也有探针。
+# 静态页不依赖任何 lib / API，只要 Next.js 还能响应 HTTP 就是 200。
+HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
+  CMD wget --no-verbose --tries=1 --spider http://localhost:3000/healthcheck-static || exit 1
 
 ENV PORT=3000
 ENV HOSTNAME="0.0.0.0"

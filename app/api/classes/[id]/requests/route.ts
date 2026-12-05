@@ -6,6 +6,7 @@
  */
 import { withApi, ok, readJson, throw400, throw403, fail } from '@/lib/api/withApi'
 import { isObjectId } from '@/lib/api/validation'
+import { classJoinRequestSchema, type ClassJoinRequestInput } from '@/lib/schemas/class'
 import { checkRateLimit } from '@/lib/rate-limit'
 import {
   createOrReuseJoinRequest,
@@ -32,12 +33,13 @@ export const POST = withApi.auth(async (req, ctx, { user }) => {
     return fail('RATE_LIMITED', '请求过于频繁，请稍后再试', 429)
   }
 
-  const body = await readJson<{ message?: string }>(req)
-  const { message } = body
+  // schema 校验：message 必须是字符串且 ≤500 字（原来是裸取，超长/非字符串会穿透到服务层）
+  const body = await readJson<ClassJoinRequestInput>(req, classJoinRequestSchema)
+  const message = body.message
 
   const result = await createOrReuseJoinRequest(classId, user.id, message)
   if (!result.ok) {
-    return fail('ERR', result.error, result.code)
+    return fail('CLASS_JOIN_FAILED', result.error, result.code)
   }
 
   // 通知班级创建人和管理员

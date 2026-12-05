@@ -7,6 +7,7 @@ import { prisma } from '@/lib/prisma'
 import type { Prisma } from '@prisma/client'
 import { isAcceptedStatus, SubmissionStatus } from '@/lib/constants/submission-status'
 import { sanitizeAvatarUrl } from '@/lib/user/avatar-url'
+import { clampPage, clampPageSize } from '@/lib/api/validation'
 
 /** 统计/列表默认排除已从作业移除的提交 */
 const ACTIVE_SUBMISSION_WHERE = { status: { not: SubmissionStatus.REMOVED } }
@@ -42,8 +43,9 @@ export async function listClassAssignmentsWithStats(
   classId: string,
   filter: ListClassAssignmentsFilter = {}
 ) {
-  const page = filter.page ?? 1
-  const pageSize = filter.pageSize ?? 20
+  // 分页上限统一收敛（原实现无上限，pageSize 可直接拉全表）
+  const page = clampPage(filter.page)
+  const pageSize = clampPageSize(filter.pageSize, 20, 100)
   const where: Prisma.ClassAssignmentWhereInput = { classId }
   const now = new Date()
   if (filter.status === 'upcoming') {
@@ -429,8 +431,9 @@ export async function listAssignmentSubmissions(
   assignmentId: string,
   filter: ListAssignmentSubmissionsFilter = {}
 ) {
-  const page = filter.page ?? 1
-  const pageSize = filter.pageSize ?? 20
+  // 分页上限统一收敛（原实现无上限，pageSize 可直接拉全表）
+  const page = clampPage(filter.page)
+  const pageSize = clampPageSize(filter.pageSize, 20, 100)
   const limit = pageSize
   const where: Prisma.ClassAssignmentSubmissionWhereInput = { assignmentId }
   if (filter.userId) where.userId = filter.userId

@@ -40,26 +40,54 @@ services:
       - PORT=3000
       - REDIS_URL=redis://:${REDIS_PASSWORD:?err}@redis:6379
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-1}
+      # 评测拓扑：默认单容器（API 进程内跑评测），行为与改造前一致。
+      # 切到拆分拓扑：JUDGE_QUEUE_DRIVER=redis + JUDGE_WORKER_ENABLED=false，
+      # 评测交给下面的 worker 服务消费 Redis Stream。
+      - JUDGE_QUEUE_DRIVER=${JUDGE_QUEUE_DRIVER:-memory}
+      - JUDGE_WORKER_ENABLED=${JUDGE_WORKER_ENABLED:-true}
     depends_on:
       mongo:
         condition: service_healthy
       redis:
         condition: service_healthy
     restart: always
+    # 让 init 进程做 PID 1 的子进程回收：评测会频繁 spawn/杀子进程，
+    # 没有 init 时僵尸进程只能靠 Node 自己 wait，异常路径下容易堆积。
+    init: true
+    # 运行时加固：应用与评测都以 nextjs（uid 1001）身份运行，不需要任何 capability。
+    #   - cap_drop ALL：去掉 Docker 默认的 CHOWN/SETUID/NET_RAW 等
+    #   - no-new-privileges：禁止 setuid 提权
+    # 注：暂未启用 read_only（运行期 Next 可能写 .next/cache 与临时目录，
+    # 未在真实镜像上验证过，贸然开启会导致启动失败）。
+    security_opt:
+      - 'no-new-privileges:true'
+    cap_drop:
+      - ALL
+    # 优雅关闭：server.ts 的内部兜底是 10s，Docker 默认也是 10s → 没有余量，
+    # 实测会出现「收到 SIGTERM 后 10s 到点被 SIGKILL」。这里放宽到 30s。
+    stop_grace_period: 30s
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 8192
     # 4G 宿主资源预算建议：app 2.0g + mongo 1g + redis 256m + 系统 ≈ 3.76g（留 ~250m 回收缓存余量）。
     # 若上调 JUDGE_MAX_CONCURRENT 或题目 memoryLimit 较大，需同步调大 app 内存上限；
     # 评测内存门控（lib/judge/memory-gate.ts）会在宿主/容器内存压力过大时自动暂停派发防 OOM。
     mem_limit: 2.0g
     cpus: '3'
-    pids_limit: 512
+    # 注意：pids_limit 与评测侧 ulimit -u（DSOJ_NPROC_LIMIT）必须一致收紧，
+    # 否则一次 fork 炸弹会先把容器 PID 打满，Node 主进程跟着挨饿。
+    pids_limit: 1024
     networks:
       - oj-network
     # tmpfs：评测临时文件（编译产物、stdin/stdout/answer）全部走内存，
-    # 消除百万行 I/O 的磁盘延迟。512m 足够 3 并发测点（单测点峰值 ~100MB）。
+    # 消除百万行 I/O 的磁盘延迟。
+    # 注意 tmpfs 页计入容器内存（与上面的 mem_limit 同一个 cgroup），
+    # 512m tmpfs + Node 堆 + g++ 峰值容易顶到 2.0g；这里收到 384m。
     # uid/gid=1001 确保挂载即属 nextjs 用户，无需 chown；exec 允许执行编译产物。
     # 容器重启自动清空，无持久化需求。
     tmpfs:
-      - /app/temp:rw,exec,size=512m,uid=1001,gid=1001
+      - /app/temp:rw,exec,size=384m,uid=1001,gid=1001
     volumes:
       - app_logs:/app/logs
       - app_uploads:/app/public/uploads
@@ -94,6 +122,90 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+
+  # ---------------------------------------------------------------------------
+  # 独立评测 worker（拆分拓扑，可选）
+  #
+  # 默认不启用：`docker compose up -d` 仍是「单容器」拓扑（app 内跑评测），
+  # 与改造前行为一致。要切换到拆分拓扑，在 .env 里设：
+  #   JUDGE_QUEUE_DRIVER=redis
+  #   JUDGE_WORKER_ENABLED=false        # app 只做 API
+  # 然后：docker compose --profile split up -d
+  #
+  # 收益：评测与 Web 故障域/资源域隔离；队列持久化（重启不丢）；worker 可单独扩容
+  #      （docker compose --profile split up -d --scale worker=3）。
+  # ---------------------------------------------------------------------------
+  worker:
+    profiles: ['split']
+    image: oj-platform:app
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${FRONTEND_URL:-https://dsoj.run}
+        NEXT_PUBLIC_BASE_URL: ${FRONTEND_URL:-https://dsoj.run}
+        APT_MIRROR: ${APT_MIRROR:-mirrors.aliyun.com}
+        NODE_MAX_OLD_SPACE_MB: ${NODE_MAX_OLD_SPACE_MB:-4096}
+        SKIP_TYPE_CHECK: ${SKIP_TYPE_CHECK:-false}
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - TZ=${TZ:-Asia/Shanghai}
+      - DATABASE_URL=mongodb://${MONGO_APP_USER:-ojuser}:${MONGO_APP_PASSWORD:?err}@mongo:27017/oj_platform?authSource=oj_platform&replicaSet=rs0
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?err}@redis:6379
+      - JWT_SECRET=${JWT_SECRET:?err}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:?err}
+      - FRONTEND_URL=${FRONTEND_URL:-https://dsoj.run}
+      - JUDGE_QUEUE_DRIVER=redis
+      - JUDGE_WORKER_ENABLED=true
+      - JUDGE_MAX_CONCURRENT=${JUDGE_MAX_CONCURRENT:-2}
+    command: ['npx', 'tsx', '--conditions=react-server', 'judge-worker.ts']
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: always
+    init: true
+    security_opt:
+      - 'no-new-privileges:true'
+      # 评测沙箱（bwrap）需要创建非特权 user/mount/pid/net 命名空间；
+      # Docker 默认 seccomp 会拦掉 unshare/clone(CLONE_NEWUSER)，导致 bwrap 无法工作。
+      # 这里只对「跑不可信代码」的 worker 放开 seccomp；文件/网络隔离由 bwrap 自己提供。
+      # 若宿主内核禁止非特权 userns，bwrap 仍会失败：JUDGE_SANDBOX=required 会直接报错，
+      # auto（默认）会降级为「仅 ulimit」并在启动日志告警。
+      - 'seccomp=unconfined'
+    cap_drop:
+      - ALL
+    stop_grace_period: 30s
+    mem_limit: 1.5g
+    cpus: '2'
+    pids_limit: 1024
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 8192
+    networks:
+      - oj-network
+    # 评测只需临时目录 + 测点缓存；不需要 uploads / backups
+    tmpfs:
+      - /app/temp:rw,exec,size=384m,uid=1001,gid=1001
+    volumes:
+      - app_logs:/app/logs
+      - app_testdata:/app/data/testdata
+    logging:
+      driver: 'json-file'
+      options:
+        max-size: '10m'
+        max-file: '5'
+    healthcheck:
+      # worker 没有 HTTP 端口：用「进程存在」判断存活
+      test: ['CMD-SHELL', 'pgrep -f "judge-worker.ts" >/dev/null || exit 1']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
 
   mongo:
     image: mongo:7
@@ -139,7 +251,10 @@ services:
 
   redis:
     image: redis:7-alpine
-    command: redis-server --requirepass ${REDIS_PASSWORD:?err} --appendonly yes
+    # maxmemory 必须显式设置：只给容器 mem_limit 而不设 maxmemory 时，
+    # Redis 会一直写到自己被 OOM kill，表现为「偶发全站 500 + 缓存全丢」。
+    # allkeys-lru：缓存/限流键都可丢，淘汰代价可接受。
+    command: redis-server --requirepass ${REDIS_PASSWORD:?err} --appendonly yes --maxmemory ${REDIS_MAXMEMORY:-192mb} --maxmemory-policy allkeys-lru
     environment:
       - REDIS_PASSWORD=${REDIS_PASSWORD:?err}
     restart: always

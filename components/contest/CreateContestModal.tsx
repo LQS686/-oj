@@ -285,12 +285,13 @@ export default function CreateContestModal({
             )}
 
             <div>
-              <label className="block text-label text-foreground mb-1.5">
+              <label htmlFor="contest-title" className="block text-label text-foreground mb-1.5">
                 竞赛名称 <span className="text-error">*</span>
               </label>
               <input
                 type="text"
                 required
+                id="contest-title"
                 value={formData.title}
                 onChange={(e) => setFormData({ ...formData, title: e.target.value })}
                 className="input w-full"
@@ -299,8 +300,11 @@ export default function CreateContestModal({
             </div>
 
             <div>
-              <label className="block text-label text-foreground mb-1.5">竞赛描述</label>
+              <label htmlFor="contest-desc" className="block text-label text-foreground mb-1.5">
+                竞赛描述
+              </label>
               <textarea
+                id="contest-desc"
                 value={formData.description}
                 onChange={(e) => setFormData({ ...formData, description: e.target.value })}
                 rows={4}
@@ -311,8 +315,11 @@ export default function CreateContestModal({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-label text-foreground mb-1.5">赛制类型</label>
+                <label htmlFor="contest-type" className="block text-label text-foreground mb-1.5">
+                  赛制类型
+                </label>
                 <select
+                  id="contest-type"
                   value={formData.type}
                   onChange={(e) => setFormData({ ...formData, type: e.target.value })}
                   className="input w-full"
@@ -323,8 +330,14 @@ export default function CreateContestModal({
               </div>
 
               <div>
-                <label className="block text-label text-foreground mb-1.5">可见性</label>
+                <label
+                  htmlFor="contest-visibility"
+                  className="block text-label text-foreground mb-1.5"
+                >
+                  可见性
+                </label>
                 <select
+                  id="contest-visibility"
                   value={formData.isPublic ? 'public' : 'private'}
                   onChange={(e) =>
                     setFormData({ ...formData, isPublic: e.target.value === 'public' })
@@ -337,12 +350,13 @@ export default function CreateContestModal({
               </div>
 
               <div>
-                <label className="block text-label text-foreground mb-1.5">
+                <label htmlFor="contest-start" className="block text-label text-foreground mb-1.5">
                   开始时间 <span className="text-error">*</span>
                 </label>
                 <input
                   type="datetime-local"
                   required
+                  id="contest-start"
                   value={formData.startTime}
                   onChange={(e) => setFormData({ ...formData, startTime: e.target.value })}
                   className="input w-full"
@@ -350,12 +364,13 @@ export default function CreateContestModal({
               </div>
 
               <div>
-                <label className="block text-label text-foreground mb-1.5">
+                <label htmlFor="contest-end" className="block text-label text-foreground mb-1.5">
                   结束时间 <span className="text-error">*</span>
                 </label>
                 <input
                   type="datetime-local"
                   required
+                  id="contest-end"
                   value={formData.endTime}
                   onChange={(e) => setFormData({ ...formData, endTime: e.target.value })}
                   className="input w-full"
@@ -363,9 +378,12 @@ export default function CreateContestModal({
               </div>
 
               <div>
-                <label className="block text-label text-foreground mb-1.5">封榜时间 (可选)</label>
+                <label htmlFor="contest-seal" className="block text-label text-foreground mb-1.5">
+                  封榜时间 (可选)
+                </label>
                 <input
                   type="datetime-local"
+                  id="contest-seal"
                   value={formData.sealRankTime}
                   onChange={(e) => setFormData({ ...formData, sealRankTime: e.target.value })}
                   className="input w-full"
@@ -378,12 +396,16 @@ export default function CreateContestModal({
 
             {!formData.isPublic && (
               <div>
-                <label className="block text-label text-foreground mb-1.5">
+                <label
+                  htmlFor="contest-password"
+                  className="block text-label text-foreground mb-1.5"
+                >
                   参赛密码 <span className="text-error">*</span>
                 </label>
                 <input
                   type="text"
                   required
+                  id="contest-password"
                   value={formData.password}
                   onChange={(e) => setFormData({ ...formData, password: e.target.value })}
                   className="input w-full"

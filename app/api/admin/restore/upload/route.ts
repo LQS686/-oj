@@ -12,10 +12,11 @@
  *   {"type":"done","result":{...}}
  * 解析前致命错误以 JSON 错误响应返回；恢复期错误以 NDJSON error 行返回。
  */
-import { withApi, throw400, errorLike } from '@/lib/api/withApi'
+import { withApi, throw400, throw409, errorLike } from '@/lib/api/withApi'
 import { getBackupConfig } from '@/lib/backup/config'
 import { uploadBackupToTemp, type BackupUploadResult } from '@/lib/backup/restore-upload'
 import { restoreFromArchive } from '@/lib/backup/restore'
+import { acquireRestoreLock } from '@/lib/backup/lock'
 import { guardLargeUploadRequest } from '@/lib/security/csrf'
 import { restoreRateLimiter } from '@/lib/rate-limit'
 import { logger } from '@/lib/logger'
@@ -65,6 +66,13 @@ export const POST = withApi.systemAdmin(async (req) => {
     return throw400('NO_FILE', '未选择文件')
   }
 
+  // 与 /api/setup/restore 互斥：同一时刻只允许一个恢复在跑（并发恢复会互相覆盖集合）
+  const lock = await acquireRestoreLock()
+  if (!lock) {
+    await upload.cleanup()
+    return throw409('已有恢复任务正在进行，请稍后再试')
+  }
+
   const encoder = new TextEncoder()
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -110,8 +118,9 @@ export const POST = withApi.systemAdmin(async (req) => {
           logger.error('[restore] 恢复失败', { error: msg })
           write(JSON.stringify({ type: 'error', message: msg }))
         } finally {
-          // 恢复完成（成功/失败）后删除临时文件
+          // 恢复完成（成功/失败）后删除临时文件 + 释放互斥锁
           await upload.cleanup()
+          await lock.release()
           try {
             controller.close()
           } catch {

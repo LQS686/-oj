@@ -19,7 +19,9 @@ import { CacheKeys } from '@/lib/constants/cache-keys'
 export function clearProblemCache(problemId: string) {
   cache.delete(CacheKeys.problem.byId(problemId))
   cache.deleteByPrefix(CacheKeys.problem.statusCounts(problemId))
-  cache.delete(CacheKeys.problem.stats(problemId))
+  // stats 的写入键是 problem:stats:{id}:{contestId}:{viewerId} 三参变体，
+  // 精确 delete 永远打不中（只能删掉 problem:stats:{id} 这个不存在的键），必须按前缀删。
+  cache.deleteByPrefix(CacheKeys.problem.stats(problemId))
   cache.deleteByPrefix(CacheKeys.problem.tags())
   cache.deleteByPrefix(CacheKeys.problem.adminListSnapshot())
   cache.deleteByPrefix(CacheKeys.problem.byIdOrNumberPrefix())

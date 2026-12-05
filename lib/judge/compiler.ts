@@ -1,13 +1,14 @@
 // 代码编译器：接收选手源代码，通过 runner.sh 沙箱编译，返回编译产物路径或错误信息
 import { writeFile, mkdir, unlink } from 'fs/promises'
 import { spawn } from 'child_process'
-import { join } from 'path'
+import { join, dirname } from 'path'
 import { existsSync } from 'fs'
 import * as crypto from 'crypto'
 import { logger } from '@/lib/logger'
 import { CompileState } from './types'
 import { getJudgeConfig } from './config'
 import { compileCacheKey, acquireCompileCache, putCompileCache } from './compile-cache'
+import { buildSandboxedInvocation } from './sandbox'
 
 export interface CompileResult {
   success: boolean
@@ -422,6 +423,27 @@ export async function compileCode(code: string, language: string): Promise<Compi
     }
 
     logger.debug(`编译命令`, { cmd: spawnCmd, args: spawnArgs, useSandbox })
+
+    // 编译期同样进沙箱：否则选手源码可以用 `#include "/app/.env"` 或
+    // `-include` 把应用文件（密钥）的内容编进报错信息里带出来。
+    // 只读写工作目录，源码本身的读取不需要其它路径。
+    if (useSandbox) {
+      // runner.sh / dsoj-watch 路径：与编译分支用同一套 cwd 推导（ESM 下 __dirname 不可靠）
+      const sandboxRunnerPath = join(process.cwd(), 'lib', 'judge', 'runner.sh')
+      const plan = buildSandboxedInvocation({
+        runnerPath: sandboxRunnerPath,
+        watchBinPath: join(dirname(sandboxRunnerPath), 'dsoj-watch'),
+        watchSrcPath: join(dirname(sandboxRunnerPath), 'dsoj-watch.c'),
+        workDir: dirname(sourcePath),
+        inner: { command: spawnCmd, args: spawnArgs },
+        env: compileEnv,
+      })
+      if (plan.sandboxed) {
+        spawnCmd = plan.command
+        spawnArgs = plan.args
+        Object.assign(compileEnv, plan.env)
+      }
+    }
 
     try {
       const { exitCode, stderr, timedOut } = await spawnCompile(

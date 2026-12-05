@@ -62,11 +62,15 @@ export interface ClassContext extends AuthContext {
 
 /**
  * 内部：异常包装 + 日志
+ *
+ * @param getAuditUser 管理类路由传入「延迟取用户」的 getter：写方法成功/失败都会落一条审计日志。
+ *   用 getter 而非直接传值，是因为用户要等 fn 内部鉴权后才知道是谁。
  */
 async function safeCall(
   fn: () => Promise<Response | unknown>,
   errorCode: string,
-  req: NextRequest
+  req: NextRequest,
+  getAuditUser?: () => { id: string } | undefined
 ): Promise<Response> {
   // P1：注入 requestId 到 logger context，便于全链路日志追踪
   //    middleware 已写入 x-request-id 响应头，这里同步到 logger
@@ -80,6 +84,16 @@ async function safeCall(
     path: url,
     errorCode,
   })
+  // 管理类写操作的审计埋点：只对写方法生效，动态 import 避免把 prisma 拉进公开路由的加载路径
+  const isWriteMethod = !['GET', 'HEAD', 'OPTIONS'].includes(String(method).toUpperCase())
+  const auditWriteIfNeeded = (status: number): void => {
+    if (!getAuditUser || !isWriteMethod) return
+    const actor = getAuditUser()
+    if (!actor) return
+    void import('@/lib/audit')
+      .then(({ auditAdminWrite }) => auditAdminWrite(req, actor, status))
+      .catch(() => undefined)
+  }
   try {
     // fail-closed：database/system/auth 触发 block 后拒绝新请求
     // 公开设置 / 健康检查 / 首页公开读除外：熔断时仍需可用，避免整站白屏
@@ -92,20 +106,26 @@ async function safeCall(
       path.startsWith('/api/health/')
     if (!skipCircuit) {
       const { errorMonitor } = await import('@/lib/error-monitor')
-      for (const key of ['database', 'system', 'auth'] as const) {
-        if (await errorMonitor.isBlockedAsync(key)) {
-          return fail('SERVICE_UNAVAILABLE', '服务暂时不可用，请稍后重试', 503)
-        }
+      // 一次 MGET 查完两个熔断键（原实现是 3 次 GET 串行）。
+      // 只有 database / auth 会熔断；system 已改为仅告警（见 lib/error-monitor.ts 阈值注释）。
+      const blocked = await errorMonitor.isBlockedManyAsync(['database', 'auth'])
+      if (blocked.database || blocked.auth) {
+        return fail('SERVICE_UNAVAILABLE', '服务暂时不可用，请稍后重试', 503)
       }
     }
     const result = await fn()
-    if (result instanceof Response) return result
+    if (result instanceof Response) {
+      auditWriteIfNeeded(result.status)
+      return result
+    }
     // 路由函数直接返回数据时，自动包装为 ok()
     const { ok } = await import('./response')
+    auditWriteIfNeeded(200)
     return ok(result)
   } catch (err: unknown) {
     const e = errorLike(err)
     if (err instanceof ApiError) {
+      auditWriteIfNeeded(err.status)
       return fail(err.code, err.message, err.status)
     }
     if (e.message === 'INVALID_JSON') {
@@ -114,8 +134,24 @@ async function safeCall(
     if (e.name === 'ValidationError') {
       return fail('VALIDATION', e.message || '参数不合法', 400)
     }
+    // 客户端输入导致的内置异常（如 body.detail.trim() 但 detail 是数字）：
+    // 这是 400 而不是 500，更不能计入 system 熔断——否则任何人构造一个类型不符的
+    // 请求体就能把全局熔断打开（原实现正是这条路径导致全站 503）。
+    if (e.name === 'TypeError' || e.name === 'RangeError') {
+      logger.warn(`[${errorCode}] 请求参数类型不合法: ${e.message || ''}`, {
+        url: req.url,
+        method: req.method,
+        stack: e.stack,
+      })
+      return fail('VALIDATION', '请求参数不合法', 400)
+    }
     if (e.code === 'P2002') {
       return fail('UNIQUE_VIOLATION', '数据已存在', 409)
+    }
+    // P2023 = 字段类型/编码与 schema 不一致，多由客户端传入非法值触发
+    if (e.code === 'P2023') {
+      logger.warn(`[${errorCode}] Prisma 字段不匹配`, { url: req.url, method: req.method })
+      return fail('VALIDATION', '请求参数不合法', 400)
     }
     if (e.code === 'P2025') {
       return fail('NOT_FOUND', '资源不存在', 404)
@@ -135,11 +171,13 @@ async function safeCall(
         {
           errorType: prismaCode ? 'database' : 'system',
           operation: errorCode,
+          route: url,
         }
       )
     } catch {
       // 监控失败不影响响应
     }
+    auditWriteIfNeeded(500)
     return serverError('服务器错误')
   } finally {
     logger.clearContext()
@@ -220,9 +258,9 @@ export const withApi = {
         async () => {
           await assertWriteCsrf(req)
           const session = getUserFromRequest(req)
-          if (!session?.userId) throw throw401()
+          if (!session?.userId) throw401()
           const user = await getCachedUser(session.userId, session.tokenVersion)
-          if (!user) throw throw401('用户不存在或登录已失效')
+          if (!user) throw401('用户不存在或登录已失效')
           const resolved = await resolveCtxParams<P>(ctx)
           return handler(req, resolved, { user })
         },
@@ -243,21 +281,26 @@ export const withApi = {
     ) => Promise<Response | unknown> | Response | unknown
   ) {
     return async (req: NextRequest, ctx: RouteContext) => {
+      // 审计：管理端写操作统一落库（用户要等鉴权后才确定，这里用 holder 延迟读取）
+      let actor: { id: string } | undefined
       return safeCall(
         async () => {
           await assertWriteCsrf(req)
           const session = getUserFromRequest(req)
-          if (!session?.userId) throw throw401()
+          if (!session?.userId) throw401()
           const user = await getCachedUser(session.userId, session.tokenVersion)
-          if (!user) throw throw401('用户不存在或登录已失效')
+          if (!user) throw401('用户不存在或登录已失效')
+          // 先记录 actor 再做权限判定：越权尝试（403）同样要留痕
+          actor = { id: user.id }
           if (!canAccessAdmin(user)) {
-            throw throw403('需要管理员权限')
+            throw403('需要管理员权限')
           }
           const resolved = await resolveCtxParams(ctx)
           return handler(req, resolved, { user })
         },
         'ADMIN',
-        req
+        req,
+        () => actor
       )
     }
   },
@@ -273,21 +316,24 @@ export const withApi = {
     ) => Promise<Response | unknown> | Response | unknown
   ) {
     return async (req: NextRequest, ctx: RouteContext) => {
+      let actor: { id: string } | undefined
       return safeCall(
         async () => {
           await assertWriteCsrf(req)
           const session = getUserFromRequest(req)
-          if (!session?.userId) throw throw401()
+          if (!session?.userId) throw401()
           const user = await getCachedUser(session.userId, session.tokenVersion)
-          if (!user) throw throw401('用户不存在或登录已失效')
+          if (!user) throw401('用户不存在或登录已失效')
+          actor = { id: user.id }
           if (!isSystemAdmin(user)) {
-            throw throw403('需要系统管理员权限')
+            throw403('需要系统管理员权限')
           }
           const resolved = await resolveCtxParams(ctx)
           return handler(req, resolved, { user })
         },
         'SYSTEM_ADMIN',
-        req
+        req,
+        () => actor
       )
     }
   },
@@ -308,17 +354,18 @@ export const withApi = {
         async () => {
           await assertWriteCsrf(req)
           const session = getUserFromRequest(req)
-          if (!session?.userId) throw throw401()
+          if (!session?.userId) throw401()
           const user = await getCachedUser(session.userId, session.tokenVersion)
-          // 会话签名有效但账号封禁/tokenVersion 失效：403 而非 401，便于前端区分「未登录」与「无权限」
-          if (!user) throw throw403('账号不可用或会话已失效')
+          // 会话签名有效但账号被删除/封禁/tokenVersion 失效：按「会话失效」处理，返回 401。
+          // 返回 403 会让前端把它当成「权限不足」而不跳登录页，用户表现为"权限忽然没了"。
+          if (!user) throw401('账号不可用或会话已失效，请重新登录')
           const resolved = await resolveCtxParams(ctx)
           const classId = resolved.params?.id
-          if (!classId) throw throw404('班级 ID 缺失')
+          if (!classId) throw404('班级 ID 缺失')
           const membership = await getClassMembership(classId, user.id)
-          if (!membership) throw throw403('不是班级成员')
+          if (!membership) throw403('不是班级成员')
           if (!allowedRoles.includes(membership.role)) {
-            throw throw403('权限不足')
+            throw403('权限不足')
           }
           return handler(req, resolved, { user, membership, classId })
         },

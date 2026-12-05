@@ -33,6 +33,14 @@ interface ObjectiveSubmitBody {
   answer?: unknown
 }
 
+/**
+ * 单题允许的作答次数上限。
+ * 客观题是「可枚举」的（4 选 1 只要 3 次以内就能试出正确答案），
+ * 原实现不限次数且每次回传 isCorrect + explanation，学生可以一路试到满分、
+ * 并把解析提前拿到手——这对班级作业的公平性是硬伤。
+ */
+const MAX_OBJECTIVE_ATTEMPTS = 3
+
 export const POST = withApi.classRole(
   ['owner', 'assistant', 'student'],
   async (req, ctx, { user }) => {
@@ -131,6 +139,49 @@ export const POST = withApi.classRole(
     const { isCorrect } = gradeObjectiveAnswer(type, referenceAnswer, studentAnswer)
     const score = isCorrect ? question.score : 0
 
+    // 7b. 作答次数守卫（见 MAX_OBJECTIVE_ATTEMPTS 注释）
+    //   - 已答对：直接幂等返回，不再接受改答（防止把对答改成错答反复刷分/刷提交数）
+    //   - 未答对且已用满次数：拒绝，避免无限枚举
+    const existing = await prisma.classAssignmentObjectiveSubmission.findUnique({
+      where: {
+        assignmentId_userId_questionId: {
+          assignmentId,
+          userId: user.id,
+          questionId,
+        },
+      },
+      select: {
+        isCorrect: true,
+        score: true,
+        submitCount: true,
+        submittedAt: true,
+        isLate: true,
+      },
+    })
+
+    // 解析只在作业结束后下发；进行中即使答对也不返回，避免被截图外传
+    const revealExplanation = status === 'ended'
+
+    if (existing?.isCorrect) {
+      return ok({
+        isCorrect: true,
+        score: existing.score,
+        explanation: revealExplanation ? question.explanation : null,
+        submitCount: existing.submitCount,
+        submittedAt: new Date(existing.submittedAt).toISOString(),
+        isLate: existing.isLate,
+        locked: true,
+      })
+    }
+
+    if (existing && existing.submitCount >= MAX_OBJECTIVE_ATTEMPTS) {
+      throw new ApiError(
+        'ATTEMPT_LIMIT_REACHED',
+        `该题作答次数已用完（最多 ${MAX_OBJECTIVE_ATTEMPTS} 次）`,
+        429
+      )
+    }
+
     // 8. upsert（@@unique([assignmentId, userId, questionId])，同题只保留最新作答）
     const submission = await prisma.classAssignmentObjectiveSubmission.upsert({
       where: {
@@ -161,11 +212,11 @@ export const POST = withApi.classRole(
       },
     })
 
-    // 9. 响应（绝不返回标准答案 answer）
+    // 9. 响应（绝不返回标准答案 answer；解析按 revealExplanation 控制）
     return ok({
       isCorrect,
       score,
-      explanation: question.explanation,
+      explanation: revealExplanation ? question.explanation : null,
       submitCount: submission.submitCount,
       submittedAt: new Date(submission.submittedAt).toISOString(),
       isLate: submission.isLate,

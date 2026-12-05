@@ -29,6 +29,8 @@ export interface ListPublicContestsResult {
     type: string
     startTime: Date
     endTime: Date
+    /** 竞赛时长（分钟）。Prisma 查询未做 select，运行期一直存在，此前的类型漏声明了它 */
+    duration: number
     isPublic: boolean
     authorId: string
     author?: { id: string; username: string; nickname: string | null } | null

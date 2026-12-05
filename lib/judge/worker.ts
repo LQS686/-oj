@@ -14,7 +14,6 @@ import {
   updateSubmissionDirect,
   updateClassAssignmentSubmissionDirect,
   incrementProblemAcceptedCount,
-  isFirstAccepted,
   isFirstAcInAssignment,
 } from '@/lib/mongodb-direct'
 import { logger } from '@/lib/logger'
@@ -22,7 +21,118 @@ import { cache } from '@/lib/cache'
 import { CacheKeys } from '@/lib/constants/cache-keys'
 import { SubmissionStatus } from '@/lib/constants/submission-status'
 import { finalizeTiming } from '@/lib/gamification/timing'
+import { markUserSolved } from '@/lib/user/solved-registry'
 import { mapTestCasesMeta, TESTCASE_META_SELECT } from './testcase-loader'
+import {
+  acquireRecoveryLease,
+  filterAliveSubmissions,
+  heartbeatAvailability,
+  releaseRecoveryLease,
+} from './heartbeat'
+import { resolveRecoveryGraceMs, selectInterruptedSubmissions } from './recovery-policy'
+import { getJudgeConfig } from './config'
+import { isRedisQueueDriver } from './queue-driver'
+import { ackStreamEntry, startStreamConsumer, type StreamConsumerHandle } from './stream-queue'
+
+/**
+ * 拆分拓扑：从 Redis Stream 取任务塞进本地执行队列，并在任务终态后 ACK。
+ *
+ * 注意 ACK 时机：**执行完成才 ACK**，不是收到消息就 ACK。
+ * 否则 worker 崩溃时消息已从 PEL 移除，任务就丢了（那正是要避免的）。
+ * 未 ACK 的消息会在 60s 后被其它 worker 用 XAUTOCLAIM 接管。
+ */
+let streamConsumer: StreamConsumerHandle | null = null
+const streamEntryBySubmission = new Map<string, string>()
+/**
+ * ACK 串行链：ACK 是 fire-and-forget 的话，进程在「任务完成 → 进程退出」的窗口里
+ * 可能来不及把 XACK 发出去，消息会留在 PEL 里，60s 后被重新投递并**重复评测**。
+ * 这里串成一条链，关停时 await 它，确保已完成的条目一定被 ACK。
+ */
+let ackChain: Promise<void> = Promise.resolve()
+
+function queueAck(entryId: string): void {
+  ackChain = ackChain.then(() => ackStreamEntry(entryId)).catch(() => undefined)
+}
+
+/** 等待所有排队中的 ACK 落库（最多 timeoutMs，避免关停被 Redis 拖住） */
+async function flushStreamAcks(timeoutMs = 2000): Promise<void> {
+  await Promise.race([
+    ackChain,
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs).unref?.()),
+  ])
+}
+
+/** 终态集合：这类提交不需要再评测，拿到（可能是重投的）消息直接 ACK 丢弃 */
+const TERMINAL_SUBMISSION_STATUSES = new Set<string>([
+  SubmissionStatus.ACCEPTED,
+  SubmissionStatus.WRONG_ANSWER,
+  SubmissionStatus.COMPILE_ERROR,
+  SubmissionStatus.RUNTIME_ERROR,
+  SubmissionStatus.TIME_LIMIT_EXCEEDED,
+  SubmissionStatus.MEMORY_LIMIT_EXCEEDED,
+  SubmissionStatus.OUTPUT_LIMIT_EXCEEDED,
+  SubmissionStatus.PRESENTATION_ERROR,
+  SubmissionStatus.SYSTEM_ERROR,
+])
+
+/**
+ * 接管来的消息可能是「上一个 worker 已经跑完但没来得及 ACK」的。
+ * 先查一次状态：已终态就直接 ACK 丢弃，避免重复评测。
+ */
+async function isAlreadyTerminal(submissionId: string): Promise<boolean> {
+  try {
+    const sub = await prisma.submission.findUnique({
+      where: { id: submissionId },
+      select: { status: true },
+    })
+    return Boolean(sub && TERMINAL_SUBMISSION_STATUSES.has(sub.status))
+  } catch {
+    // 查不到就当未终态（宁可重跑一次，也不丢任务）
+    return false
+  }
+}
+
+function startStreamBridge(): void {
+  if (streamConsumer) return
+  streamConsumer = startStreamConsumer(({ job, entryId, claimed }) => {
+    streamEntryBySubmission.set(job.submissionId, entryId)
+    if (claimed) {
+      logger.warn('[judge-stream] 接管了其它 worker 未 ACK 的任务', {
+        submissionId: job.submissionId,
+        entryId,
+      })
+    }
+    void (async () => {
+      if (claimed && (await isAlreadyTerminal(job.submissionId))) {
+        logger.info('[judge-stream] 任务已是终态，跳过重复评测并 ACK', {
+          submissionId: job.submissionId,
+          entryId,
+        })
+        streamEntryBySubmission.delete(job.submissionId)
+        queueAck(entryId)
+        return
+      }
+      await judgeQueue.add(job)
+    })().catch((err) => {
+      logger.error('[judge-stream] 任务入本地队列失败', err, { submissionId: job.submissionId })
+    })
+  })
+
+  const ackIfDone = (job: QueuedJob) => {
+    const entryId = streamEntryBySubmission.get(job.id)
+    if (!entryId) {
+      logger.warn('[judge-stream] 任务终态但找不到对应 Stream 条目，跳过 ACK', {
+        jobId: job.id,
+      })
+      return
+    }
+    streamEntryBySubmission.delete(job.id)
+    logger.info('[judge-stream] ACK 任务', { jobId: job.id, entryId })
+    queueAck(entryId)
+  }
+  judgeQueue.on('completed', (job: QueuedJob) => ackIfDone(job))
+  judgeQueue.on('failed', (job: QueuedJob) => ackIfDone(job))
+}
 
 // 任务进入 active：立刻写 JUDGING，避免刷新后仍显示 PENDING、看起来像卡死
 // 必须用 onlyFromStatuses=PENDING：CE/小数据题可能在本回调跑完前已写出终态，
@@ -150,7 +260,7 @@ if (judgeQueue.listenerCount('completed') === 0)
       cache.delete(`submission:byId:${result.submissionId}`)
       // statusCounts 实际 key 含 contestId/viewerId 变体，需按题目前缀失效
       cache.deleteByPrefix(CacheKeys.problem.statusCounts(submission.problemId))
-      cache.delete(CacheKeys.problem.stats(submission.problemId))
+      cache.deleteByPrefix(CacheKeys.problem.stats(submission.problemId))
       cache.delete(CacheKeys.problem.byId(submission.problemId))
 
       const assignmentSubmissionId = submission.assignmentSubmissionId ?? null
@@ -193,17 +303,13 @@ if (judgeQueue.listenerCount('completed') === 0)
 
           if (!deferGlobalAc) {
             await incrementProblemAcceptedCount(submission.problemId)
-            const isFirstAcGlobal = await isFirstAccepted(
-              submission.problemId,
-              submission.userId,
-              result.submissionId
-            )
+            // 首次 AC 以 UserSolved 的唯一索引为准（原子插入），不再是「先加再查」两步
+            const isFirstAcGlobal = await markUserSolved({
+              userId: submission.userId,
+              problemId: submission.problemId,
+              submissionId: result.submissionId,
+            })
             if (isFirstAcGlobal) {
-              await prisma.user.update({
-                where: { id: submission.userId },
-                data: { solvedCount: { increment: 1 } },
-              })
-
               logger.info(`用户首次AC题目`, { problemId: submission.problemId })
 
               const { clearRankingCache } = await import('@/lib/ranking/service')
@@ -427,69 +533,130 @@ if (judgeQueue.listenerCount('failed') === 0)
 
 // 启动时扫描 DB 中 status=PENDING/JUDGING/RUNNING 的 submission
 // submitCode 创建时写 PENDING；任务 active 时写 JUDGING；完成后写终态。
-// Worker 崩溃后：JUDGING/RUNNING → SE（避免启动瞬间重跑大数据量题打崩进程）；PENDING 重新入队。
+// 崩溃恢复策略（详见 lib/judge/recovery-policy.ts）：
+//   - JUDGING/RUNNING：只有在「没有存活心跳」且「已超过宽限期」时才判 SE，
+//     避免多实例/滚动更新时把别的实例正在跑的任务判死；
+//   - PENDING：重新入队（仅在持有恢复租约的实例上执行，防止重复评测）。
+async function recoverInterruptedSubmissions(): Promise<void> {
+  const graceMs = resolveRecoveryGraceMs(getJudgeConfig().jobTimeoutMs)
+  const cutoff = new Date(Date.now() - graceMs)
+
+  // 数据库侧先按时间收敛，避免每次巡检扫全表
+  const candidates = await prisma.submission.findMany({
+    where: {
+      status: { in: [SubmissionStatus.JUDGING, SubmissionStatus.RUNNING] },
+      submittedAt: { lt: cutoff },
+    },
+    select: { id: true, submittedAt: true },
+  })
+  if (candidates.length === 0) return
+
+  // 心跳不可判定时（Redis 配了但连不上）必须跳过本轮：
+  // 把「读不到心跳」当成「没有心跳」会误杀其它实例正在评测的任务。
+  const availability = await heartbeatAvailability()
+  if (availability === 'unavailable') {
+    logger.warn('Redis 暂不可用，跳过本轮中断判定（避免误杀在跑任务）', {
+      candidates: candidates.length,
+    })
+    return
+  }
+
+  const alive =
+    availability === 'ok'
+      ? await filterAliveSubmissions(candidates.map((c) => c.id))
+      : new Set<string>()
+
+  const interruptedIds = selectInterruptedSubmissions(candidates, {
+    now: Date.now(),
+    graceMs,
+    alive,
+  })
+  const skipped = candidates.length - interruptedIds.length
+  if (skipped > 0) {
+    logger.info(`跳过 ${skipped} 个仍有存活心跳的中间态提交（可能由其它实例评测中）`)
+  }
+  if (interruptedIds.length === 0) return
+
+  await Promise.allSettled(
+    interruptedIds.map((id) =>
+      updateSubmissionDirect(
+        id,
+        {
+          status: SubmissionStatus.SYSTEM_ERROR,
+          message: '评测进程异常中断，请重新提交',
+        },
+        { forceStatus: true }
+      )
+    )
+  )
+  logger.warn(`已将 ${interruptedIds.length} 个中断中的评测标记为 SE（请用户重交）`)
+}
+
+/**
+ * 把「卡在 PENDING」的提交重新入队。
+ *
+ * 与启动恢复一样，这一步在多实例下必须去重：同一提交只能入队一次。
+ * 判重方式是 judgeQueue.getJob(id)（waiting / active / 最近完成都会有记录）。
+ *
+ * @param minAgeMs 只处理「已存在超过该时长」的 PENDING，避免与正在提交的请求抢跑
+ */
+async function requeuePendingSubmissions(minAgeMs = 0): Promise<number> {
+  const cutoff = new Date(Date.now() - minAgeMs)
+  const pendingSubmissions = await prisma.submission.findMany({
+    where: {
+      status: SubmissionStatus.PENDING,
+      ...(minAgeMs > 0 ? { submittedAt: { lt: cutoff } } : {}),
+    },
+    include: { problem: { include: { testCases: { select: TESTCASE_META_SELECT } } } },
+  })
+  if (pendingSubmissions.length === 0) return 0
+
+  let requeued = 0
+  await Promise.allSettled(
+    pendingSubmissions.map(async (sub) => {
+      try {
+        if (!sub.problem) {
+          logger.warn(`跳过恢复：题目不存在`, { submissionId: sub.id })
+          return
+        }
+        // 去重：本地队列/执行中/刚完成，或已在 Redis Stream 中排队
+        if (await judgeQueue.hasPending(sub.id)) return
+
+        const testCases = mapTestCasesMeta(sub.problem.testCases)
+        const job: JudgeJob = {
+          submissionId: sub.id,
+          problemId: sub.problemId,
+          userId: sub.userId,
+          code: sub.code,
+          language: sub.language,
+          timeLimit: sub.problem.timeLimit,
+          memoryLimit: sub.problem.memoryLimit,
+          comparisonMode: (sub.problem.comparisonMode ?? 'default') as ComparisonMode,
+          realPrecision: sub.problem.realPrecision ?? 3,
+          spjCode: (sub.problem as { spjCode?: string | null }).spjCode ?? null,
+          testCases,
+        }
+        await addJudgeJob(job)
+        requeued++
+        logger.info(`已恢复任务`, { submissionId: sub.id })
+      } catch (err) {
+        logger.error(`恢复任务失败`, err, { submissionId: sub.id })
+      }
+    })
+  )
+  return requeued
+}
+
 async function recoverPendingJobs() {
   try {
-    // 崩溃时卡在 JUDGING/RUNNING 的记录：标 SE，避免启动瞬间再次跑大数据量题把进程打崩
-    const interrupted = await prisma.submission.findMany({
-      where: {
-        status: { in: [SubmissionStatus.JUDGING, SubmissionStatus.RUNNING] },
-      },
-      select: { id: true },
-    })
-    if (interrupted.length > 0) {
-      await Promise.allSettled(
-        interrupted.map((sub) =>
-          updateSubmissionDirect(
-            sub.id,
-            {
-              status: SubmissionStatus.SYSTEM_ERROR,
-              message: '评测进程异常中断，请重新提交',
-            },
-            { forceStatus: true }
-          )
-        )
-      )
-      logger.warn(`已将 ${interrupted.length} 个中断中的评测标记为 SE（请用户重交）`)
-    }
+    await recoverInterruptedSubmissions()
 
-    const pendingSubmissions = await prisma.submission.findMany({
-      where: { status: SubmissionStatus.PENDING },
-      include: { problem: { include: { testCases: { select: TESTCASE_META_SELECT } } } },
-    })
-    if (pendingSubmissions.length === 0) {
+    const requeued = await requeuePendingSubmissions()
+    if (requeued === 0) {
       logger.info('无需恢复的任务')
-      return
+    } else {
+      logger.info(`已重新入队 ${requeued} 个待恢复任务`)
     }
-    logger.info(`发现 ${pendingSubmissions.length} 个待恢复任务，重新入队`)
-    await Promise.allSettled(
-      pendingSubmissions.map(async (sub) => {
-        try {
-          if (!sub.problem) {
-            logger.warn(`跳过恢复：题目不存在`, { submissionId: sub.id })
-            return
-          }
-          const testCases = mapTestCasesMeta(sub.problem.testCases)
-          const job: JudgeJob = {
-            submissionId: sub.id,
-            problemId: sub.problemId,
-            userId: sub.userId,
-            code: sub.code,
-            language: sub.language,
-            timeLimit: sub.problem.timeLimit,
-            memoryLimit: sub.problem.memoryLimit,
-            comparisonMode: (sub.problem.comparisonMode ?? 'default') as ComparisonMode,
-            realPrecision: sub.problem.realPrecision ?? 3,
-            spjCode: (sub.problem as { spjCode?: string | null }).spjCode ?? null,
-            testCases,
-          }
-          await addJudgeJob(job)
-          logger.info(`已恢复任务`, { submissionId: sub.id })
-        } catch (err) {
-          logger.error(`恢复任务失败`, err, { submissionId: sub.id })
-        }
-      })
-    )
   } catch (err) {
     logger.error('扫描待恢复任务失败', err)
   }
@@ -498,6 +665,13 @@ async function recoverPendingJobs() {
 // 定时器引用（保存以便统一优雅关闭时清理，关闭逻辑由 server.ts 调用 disposeWorker 处理）
 let statsInterval: NodeJS.Timeout | null = null
 let cleanupInterval: NodeJS.Timeout | null = null
+let recoveryInterval: NodeJS.Timeout | null = null
+
+/**
+ * 巡检时只重投「至少 30 秒前提交」的 PENDING：
+ * 刚创建的提交属于正常流程（submitCode 已经入队），巡检插手只会造成重复入队。
+ */
+const PENDING_SWEEP_MIN_AGE_MS = 30_000
 
 // 守卫：Next.js dev 模式热重载时避免重复注册定时器/恢复任务
 declare global {
@@ -507,6 +681,11 @@ declare global {
 if (!global.__judgeWorkerInitialized) {
   global.__judgeWorkerInitialized = true
 
+  // 拆分拓扑：本进程若被配置为 worker（且驱动是 redis），从 Stream 取任务
+  if (isRedisQueueDriver()) {
+    startStreamBridge()
+  }
+
   // 定期输出队列状态
   statsInterval = setInterval(async () => {
     try {
@@ -515,6 +694,7 @@ if (!global.__judgeWorkerInitialized) {
         waiting: stats.waiting,
         active: stats.active,
         completed: stats.completed,
+        driver: isRedisQueueDriver() ? 'redis' : 'memory',
       })
     } catch (err) {
       logger.error('获取队列状态失败', err)
@@ -530,15 +710,46 @@ if (!global.__judgeWorkerInitialized) {
     }
   }, 600000)
 
-  // 在文件末尾启动恢复
-  recoverPendingJobs().then(() => {
-    logger.info('评测Worker已启动')
-    logger.info('正在监听评测队列...')
-  })
+  // 巡检：每 60s 做两件事
+  //   1) 处理「已过宽限期且无心跳」的中间态 → SE
+  //   2) 把卡住的 PENDING 重新入队
+  // 两者都是幂等的：多实例同时跑不会造成重复评测（入队前有 getJob 去重）。
+  const sweep = () => {
+    void recoverInterruptedSubmissions().catch((e) => {
+      logger.error('巡检中断任务失败', e)
+    })
+    void requeuePendingSubmissions(PENDING_SWEEP_MIN_AGE_MS).catch((e) => {
+      logger.error('巡检 PENDING 任务失败', e)
+    })
+  }
+  recoveryInterval = setInterval(sweep, 60_000)
+  recoveryInterval.unref?.()
+  // 启动后 5s 补跑一次：崩溃重启时旧进程的恢复租约可能还没过期（TTL 120s），
+  // 导致启动恢复被跳过；没有这次补跑，任务要干等 60s 才被处理。
+  const firstSweep = setTimeout(sweep, 5_000)
+  firstSweep.unref?.()
+
+  // 启动恢复：只有抢到租约的实例负责（多实例/滚动更新时避免重复恢复与重复评测）
+  void acquireRecoveryLease()
+    .then(async (leader) => {
+      if (!leader) {
+        logger.info('其它实例持有恢复租约，本实例跳过启动恢复')
+        return
+      }
+      await recoverPendingJobs()
+    })
+    .then(() => {
+      logger.info('评测Worker已启动')
+      logger.info('正在监听评测队列...')
+    })
+    .catch((e) => {
+      logger.error('启动恢复失败', e)
+    })
 }
 
 // 清理 Worker 定时器（供 server.ts 统一优雅关闭调用；judgeQueue.dispose 由其另行调用）
-export function disposeWorker() {
+// 返回 Promise：关停时要先把已完成的 Stream ACK 冲出去，否则进程退出会留 PEL 残留 → 重复评测
+export async function disposeWorker(): Promise<void> {
   if (statsInterval) {
     clearInterval(statsInterval)
     statsInterval = null
@@ -547,4 +758,16 @@ export function disposeWorker() {
     clearInterval(cleanupInterval)
     cleanupInterval = null
   }
+  if (recoveryInterval) {
+    clearInterval(recoveryInterval)
+    recoveryInterval = null
+  }
+  if (streamConsumer) {
+    streamConsumer.stop()
+    streamConsumer = null
+  }
+  streamEntryBySubmission.clear()
+  await flushStreamAcks(2000)
+  // 主动释放恢复租约：否则正常重启也要白等 TTL(120s) 才能做启动恢复
+  await releaseRecoveryLease().catch(() => undefined)
 }

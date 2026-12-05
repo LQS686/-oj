@@ -41,8 +41,14 @@ export function PreferencesSection({
           做题偏好
         </div>
         <div>
-          <label className="block text-label text-foreground mb-1.5">默认编程语言</label>
+          <label
+            htmlFor="default-code-language"
+            className="block text-label text-foreground mb-1.5"
+          >
+            默认编程语言
+          </label>
           <select
+            id="default-code-language"
             className="input cursor-pointer max-w-xs"
             value={preferences.defaultCodeLanguage}
             onChange={(e) => onDefaultCodeLanguageChange(e.target.value)}
@@ -70,13 +76,24 @@ export function PreferencesSection({
             className="flex items-center justify-between gap-4 py-3.5 border-b border-border/60 last:border-0"
           >
             <div className="min-w-0">
-              <div className="font-medium text-foreground text-sm">{item.label}</div>
-              <div className="text-xs text-muted-foreground mt-0.5">{item.desc}</div>
+              <label
+                htmlFor={`notif-${item.key}`}
+                className="font-medium text-foreground text-sm cursor-pointer"
+              >
+                {item.label}
+              </label>
+              <div id={`notif-${item.key}-desc`} className="text-xs text-muted-foreground mt-0.5">
+                {item.desc}
+              </div>
             </div>
             <label className="relative inline-flex items-center cursor-pointer shrink-0">
+              {/* 可见文案原来在 <label> 外面，屏幕阅读器读到的是「未命名复选框」。
+                  这里把 label 与 input 用 htmlFor/id 关联，并挂上描述文本。 */}
               <input
+                id={`notif-${item.key}`}
                 type="checkbox"
                 className="sr-only peer"
+                aria-describedby={`notif-${item.key}-desc`}
                 checked={preferences.notifications[item.key]}
                 onChange={(e) => onNotificationChange(item.key, e.target.checked)}
               />

@@ -4,6 +4,7 @@
 import { withApi, ok, readJson, throw400, throw404 } from '@/lib/api/withApi'
 import { isObjectId } from '@/lib/api/validation'
 import { deleteAnnouncement, updateAnnouncement } from '@/lib/announcement/service'
+import { announcementUpdateSchema, type AnnouncementUpdateBody } from '@/lib/schemas/announcement'
 import { prisma } from '@/lib/prisma'
 
 export const PATCH = withApi.systemAdmin(async (req, ctx) => {
@@ -13,24 +14,8 @@ export const PATCH = withApi.systemAdmin(async (req, ctx) => {
   const existing = await prisma.systemAnnouncement.findUnique({ where: { id: resolved } })
   if (!existing) throw404('公告不存在')
 
-  const body = await readJson<{
-    title?: string
-    content?: string
-    isPinned?: boolean
-    isPublished?: boolean
-    publishedAt?: string | null
-    expiresAt?: string | null
-  }>(req)
-
-  if (body.title !== undefined) {
-    const t = body.title.trim()
-    if (!t) throw400('MISSING_TITLE', '公告标题不能为空')
-    if (t.length > 200) throw400('TITLE_TOO_LONG', '公告标题不能超过 200 字')
-  }
-  if (body.content !== undefined) {
-    if (!body.content.trim()) throw400('MISSING_CONTENT', '公告内容不能为空')
-    if (body.content.length > 50_000) throw400('CONTENT_TOO_LONG', '公告内容不能超过 50000 字')
-  }
+  // schema 已做 trim、长度与时间格式校验
+  const body = await readJson<AnnouncementUpdateBody>(req, announcementUpdateSchema)
 
   const updated = await updateAnnouncement(resolved, {
     title: body.title,

@@ -120,7 +120,10 @@ export async function getUserFullStats(userId: string, viewerId?: string | null)
       distinct: ['problemId'],
     }),
     prisma.submission.findMany({
-      where: isSelf ? { userId } : { userId, problem: { is: { isPublic: true } } },
+      // Prisma 的 MongoDB 连接器不支持 relation filter（where: { problem: { is: {...} } }），
+      // 这里先取「最近若干条」，随后在内存中按题目的 isPublic 过滤（见下方 recentSubmissions 注释）。
+      // 多取一些是为了过滤后仍能凑满 10 条。
+      where: { userId },
       select: {
         id: true,
         status: true,
@@ -133,7 +136,7 @@ export async function getUserFullStats(userId: string, viewerId?: string | null)
         },
       },
       orderBy: { submittedAt: 'desc' },
-      take: 10,
+      take: isSelf ? 10 : 50,
     }),
     prisma.submission.findMany({
       where: {
@@ -152,6 +155,22 @@ export async function getUserFullStats(userId: string, viewerId?: string | null)
     prisma.solution.count({ where: { authorId: userId } }),
     prisma.contestParticipant.count({ where: { userId } }),
   ])
+
+  // 非本人主页只展示「公开题目」上的最近提交。
+  // 原实现把 isPublic 写在 relation filter 里，Mongo 连接器不支持；
+  // 这里改成一次批量查题目可见性再内存过滤（最多 50 个 id，代价可忽略）。
+  if (!isSelf && recentSubmissions.length > 0) {
+    const problemIds = [...new Set(recentSubmissions.map((s) => s.problemId))]
+    const publicProblems = await prisma.problem.findMany({
+      where: { id: { in: problemIds }, isPublic: true },
+      select: { id: true },
+    })
+    const publicSet = new Set(publicProblems.map((p) => p.id))
+    for (let i = recentSubmissions.length - 1; i >= 0; i--) {
+      if (!publicSet.has(recentSubmissions[i].problemId)) recentSubmissions.splice(i, 1)
+    }
+    if (recentSubmissions.length > 10) recentSubmissions.splice(10)
+  }
 
   // Build status counts from groupBy
   const statusCount: Record<string, number> = {}

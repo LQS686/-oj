@@ -78,9 +78,10 @@ jobs:
         run: npm run typecheck
 
       - name: ESLint
-        # 注：项目存在大量历史 no-explicit-any warn（约 890 处），暂不能直接 lint:ci
-        # 严格检查（--max-warnings=0）保留为本地 npm run lint:ci，待逐步清理后再启用
-        run: npm run lint
+        # 零告警门禁。历史上这里只能跑 `lint`（允许 warn），注释称约 890 处 any 告警；
+        # 实测全仓 any 仅十余处且集中在测试，已可用 `lint:ci`（--max-warnings=0）。
+        # 若后续引入告警，请修掉而不是把门禁降回 `lint`。
+        run: npm run lint:ci
 
       - name: Unit tests
         run: npm test
@@ -89,3 +90,39 @@ jobs:
         run: npm run build
         env:
           NEXT_TELEMETRY_DISABLED: 1
+
+      - name: Validate docker compose config
+        # 只做语法/变量插值校验，不启动容器。
+        # compose 里用了 `${VAR:?err}` 强制必填，故此处注入占位值；
+        # .env 是 compose 的 env_file，必须先存在。
+        env:
+          JWT_SECRET: ci_dummy_jwt_secret_at_least_32_characters_long
+          ENCRYPTION_KEY: ci_dummy_encryption_key_32_bytes__
+          MONGO_ROOT_PASSWORD: ci_dummy
+          MONGO_APP_PASSWORD: ci_dummy
+          REDIS_PASSWORD: ci_dummy
+        run: |
+          cp .env.example .env
+          docker compose config -q
+
+  docker-build:
+    # 镜像构建较慢（apt + npm ci），只在 push 到主干时跑，避免拖慢每次 PR
+    if: github.event_name == 'push'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

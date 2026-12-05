@@ -1,9 +1,11 @@
 import type { NextRequest } from 'next/server'
 import type Redis from 'ioredis'
+import crypto from 'node:crypto'
 import { NextResponse } from 'next/server'
 import { logger } from './logger'
 import { isRedisConfigured } from './redis'
 import { resolveClientIp, getTrustedProxyCount } from './http/client-ip'
+import { waitForRedisReady } from './redis-ready'
 
 interface RateLimitConfig {
   maxRequests: number
@@ -104,6 +106,11 @@ class RedisRateLimiter {
       try {
         const { getRedisClient } = await import('./redis')
         const client = getRedisClient()
+        // 首次调用往往早于 ioredis 建立连接：先等它就绪，
+        // 否则「第一个请求」会误判不可用并降级到内存限流。
+        if (!(await waitForRedisReady(client))) {
+          throw new Error(`redis status=${client.status}`)
+        }
         await client.ping()
         this.redis = client
         this.ready = true
@@ -172,6 +179,72 @@ class RedisRateLimiter {
       return null
     }
   }
+
+  /**
+   * 双桶原子计数（1 次 RTT 同时更新两个桶）：
+   *   桶 A：路由模板（防单接口刷）
+   *   桶 B：IP 全站总量（防路径枚举绕过）
+   * 原先 middleware 只做 A（且按真实 pathname 分桶），既贵又可绕过；
+   * 现在两个桶合并在一次 Lua 调用里，比原来单桶的 INCR+PTTL 还少一次往返。
+   */
+  async checkDual(
+    routeKey: string,
+    routeConfig: RateLimitConfig,
+    globalKey: string,
+    globalConfig: RateLimitConfig
+  ): Promise<DualRateLimitResult | null | 'unavailable'> {
+    if (!(await this.ensureReady()) || !this.redis) {
+      if (isRedisConfigured() && process.env.NODE_ENV === 'production') {
+        return 'unavailable'
+      }
+      return null
+    }
+
+    try {
+      const raw = (await this.redis.eval(
+        DUAL_BUCKET_LUA,
+        2,
+        `ratelimit:${routeKey}`,
+        `ratelimit:${globalKey}`,
+        String(routeConfig.windowMs),
+        String(globalConfig.windowMs)
+      )) as number[]
+
+      const [routeCount, routePttl, globalCount, globalPttl] = raw.map((v) => Number(v))
+      const build = (
+        scope: 'route' | 'global',
+        count: number,
+        pttl: number,
+        config: RateLimitConfig
+      ): DualRateLimitResult => {
+        const ttl = pttl > 0 ? pttl : config.windowMs
+        const resetTime = Date.now() + ttl
+        const success = count <= config.maxRequests
+        return {
+          success,
+          scope,
+          limit: config.maxRequests,
+          remaining: Math.max(0, config.maxRequests - count),
+          resetTime,
+          ...(success ? {} : { retryAfter: Math.ceil(ttl / 1000) }),
+        }
+      }
+
+      const route = build('route', routeCount, routePttl, routeConfig)
+      const global = build('global', globalCount, globalPttl, globalConfig)
+      // 取更严格的一方：任一未通过即拒绝
+      if (!route.success) return route
+      if (!global.success) return global
+      return { ...route, remaining: Math.min(route.remaining, global.remaining) }
+    } catch (error) {
+      logger.error('[rate-limit] Redis 双桶计数失败', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+      this.ready = false
+      if (process.env.NODE_ENV === 'production') return 'unavailable'
+      return null
+    }
+  }
 }
 
 const redisRateLimiter = new RedisRateLimiter()
@@ -189,6 +262,33 @@ interface RateLimitResult {
   resetTime: number
   retryAfter?: number
 }
+
+/** 双桶限流结果：额外标注是哪个桶拒绝的，便于前端/日志区分 */
+interface DualRateLimitResult extends RateLimitResult {
+  scope: 'route' | 'global'
+}
+
+/**
+ * 双桶原子计数 Lua：一次往返完成「路由模板桶 + IP 全站桶」的 INCR/PEXPIRE/PTTL。
+ * 返回 [routeCount, routePttl, globalCount, globalPttl]
+ */
+const DUAL_BUCKET_LUA = `
+local routeCount = redis.call('INCR', KEYS[1])
+if routeCount == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+local globalCount = redis.call('INCR', KEYS[2])
+if globalCount == 1 then redis.call('PEXPIRE', KEYS[2], ARGV[2]) end
+local routePttl = redis.call('PTTL', KEYS[1])
+if routePttl < 0 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+  routePttl = tonumber(ARGV[1])
+end
+local globalPttl = redis.call('PTTL', KEYS[2])
+if globalPttl < 0 then
+  redis.call('PEXPIRE', KEYS[2], ARGV[2])
+  globalPttl = tonumber(ARGV[2])
+end
+return {routeCount, routePttl, globalCount, globalPttl}
+`
 
 function checkMemoryRateLimit(key: string, config: RateLimitConfig): RateLimitResult {
   const now = Date.now()
@@ -236,6 +336,44 @@ async function checkRateLimit(
   if (redisResult) return redisResult
 
   return checkMemoryRateLimit(key, config)
+}
+
+/**
+ * 双桶限流（路由模板桶 + IP 全站桶）。
+ * 未配置 Redis（本地开发）时退化为两次内存计数，语义一致。
+ */
+async function checkDualRateLimit(
+  routeKey: string,
+  routeConfig: RateLimitConfig = defaultConfig,
+  globalKey: string = routeKey,
+  globalConfig: RateLimitConfig = defaultConfig
+): Promise<DualRateLimitResult> {
+  const routeRedisKey = `${routeConfig.keyPrefix || 'default'}:${routeKey}`
+  const globalRedisKey = `${globalConfig.keyPrefix || 'default'}:${globalKey}`
+
+  const redisResult = await redisRateLimiter.checkDual(
+    routeRedisKey,
+    routeConfig,
+    globalRedisKey,
+    globalConfig
+  )
+  if (redisResult === 'unavailable') {
+    return {
+      success: false,
+      scope: 'route',
+      limit: routeConfig.maxRequests,
+      remaining: 0,
+      resetTime: Date.now() + routeConfig.windowMs,
+      retryAfter: 30,
+    }
+  }
+  if (redisResult) return redisResult
+
+  const route = checkMemoryRateLimit(routeRedisKey, routeConfig)
+  const global = checkMemoryRateLimit(globalRedisKey, globalConfig)
+  if (!route.success) return { ...route, scope: 'route' }
+  if (!global.success) return { ...global, scope: 'global' }
+  return { ...route, scope: 'route', remaining: Math.min(route.remaining, global.remaining) }
 }
 
 export interface RateLimitOptions {
@@ -344,7 +482,14 @@ export function createRateLimiter(options: RateLimitOptions = {}) {
 export const authRateLimiter = rateLimit({
   maxRequests: 10,
   windowMs: 60000,
-  keyGenerator: (req) => `auth:${getClientIP(req)}`,
+  // unknown IP（无任何可信代理头）时不能退化成一个共享常量桶：
+  // 那会让单个攻击者把全站匿名登录打到 429（历史审计 N-5 的同类问题）。
+  // 这里给未知来源一个每次请求独立的键，等同放行——真正的暴力破解防线是
+  // login-service 的账号锁定（按 userId 计数，与 IP 无关）。
+  keyGenerator: (req) => {
+    const ip = getClientIP(req)
+    return ip === 'unknown' ? `auth:${crypto.randomUUID()}` : `auth:${ip}`
+  },
   message: '登录尝试过于频繁，请稍后再试',
 })
 
@@ -382,8 +527,8 @@ export const restoreRateLimiter = rateLimit({
   message: '备份恢复过于频繁，请稍后再试',
 })
 
-export { checkRateLimit, getClientIP }
-export type { RateLimitConfig, RateLimitResult }
+export { checkRateLimit, checkDualRateLimit, getClientIP }
+export type { RateLimitConfig, RateLimitResult, DualRateLimitResult }
 
 /** 供自定义 server（IncomingMessage）限流使用；可传 socket.remoteAddress 作无代理回退 */
 export function getClientIPFromHeaders(

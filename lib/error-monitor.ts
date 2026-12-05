@@ -1,5 +1,5 @@
 import { logger, formatLogTimestamp } from './logger'
-import { redisCache } from './redis'
+import { redisCache, isRedisConfigured } from './redis'
 
 export interface ErrorStats {
   count: number
@@ -41,25 +41,30 @@ class ErrorMonitor {
       action: 'alert',
     })
 
-    // 数据库错误阈值（硬拦：与 auth 一致写 blockedUntil，供调用方 fail-closed）
+    // 数据库错误阈值（硬拦：写 blockedUntil，供调用方 fail-closed）
+    // 只有 DB 真的挂了才值得熔断——它是全站共享的基础设施。
     this.thresholds.set('database', {
       maxCount: 5,
       timeWindow: 60,
       action: 'block',
     })
 
-    // 认证错误阈值
+    // 认证错误阈值：auth 层未预期异常（不是普通的 401 密码错误）才计数
     this.thresholds.set('auth', {
-      maxCount: 20,
+      maxCount: 50,
       timeWindow: 60,
       action: 'block',
     })
 
-    // 系统错误阈值
+    // 系统错误：只告警，不熔断。
+    // 原实现是 3 次/60s 硬拦，且 scope 固定为全局 "system"：
+    // 任一接口连出 3 个未捕获异常（甚至只要构造一个类型不符的请求体触发 TypeError），
+    // 全站 API（含登录、提交）就会 503 60 秒——把「一个功能坏了」放大成「整站不可用」。
+    // 熔断只应服务于「基础设施不可用」这种全局故障，业务代码异常交给日志与错误率看板。
     this.thresholds.set('system', {
-      maxCount: 3,
+      maxCount: 30,
       timeWindow: 60,
-      action: 'block',
+      action: 'alert',
     })
   }
 
@@ -267,6 +272,50 @@ class ErrorMonitor {
     if (this.isBlocked(key)) return true
     const remote = await redisCache.get<{ until: number }>(`error-block:${key}`)
     return !!(remote && remote.until > Date.now())
+  }
+
+  /**
+   * 批量查询多个熔断键（1 次 MGET，替代循环 isBlockedAsync 的 N 次 GET）。
+   * withApi 每条请求都要检查熔断状态，逐个 GET 会在热路径上叠加 RTT。
+   * 返回值只包含 true 的键，调用方用 `blocked.database` 这类判断即可。
+   */
+  async isBlockedManyAsync(keys: string[]): Promise<Partial<Record<string, boolean>>> {
+    const blocked: Partial<Record<string, boolean>> = {}
+    const remoteKeys: string[] = []
+    for (const key of keys) {
+      if (this.isBlocked(key)) blocked[key] = true
+      else remoteKeys.push(`error-block:${key}`)
+    }
+    if (remoteKeys.length === 0) return blocked
+
+    const values = await this.mget(remoteKeys)
+    values.forEach((raw, i) => {
+      if (!raw) return
+      const key = remoteKeys[i]
+      if (!key) return
+      try {
+        const parsed = JSON.parse(raw) as { until?: number }
+        if (parsed && typeof parsed.until === 'number' && parsed.until > Date.now()) {
+          blocked[key] = true
+        }
+      } catch {
+        /* 值损坏按未熔断处理 */
+      }
+    })
+    return blocked
+  }
+
+  /** 单次 MGET；Redis 未配置或未就绪时返回全 null（不阻塞请求） */
+  private async mget(keys: string[]): Promise<Array<string | null>> {
+    if (!isRedisConfigured()) return keys.map(() => null)
+    try {
+      const { getRedisClient } = await import('./redis')
+      const client = getRedisClient()
+      if (client.status !== 'ready') return keys.map(() => null)
+      return (await client.mget(...keys)) as Array<string | null>
+    } catch {
+      return keys.map(() => null)
+    }
   }
 }
 

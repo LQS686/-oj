@@ -34,6 +34,25 @@ export function toBool(value: unknown): boolean {
   return value === true || value === 'true' || value === '1' || value === 1
 }
 
+/**
+ * 分页参数统一收敛。
+ *
+ * 之前各路由各写一套：有的 `Math.min(100, ...)`，有的只 `Math.max(1, ...)`，
+ * 后者允许 `pageSize=100000` 一次拉全表（笔记正文单条可达 50KB）。
+ * 所有分页入口应当只用这两个函数，保证上限一致。
+ */
+export function clampPage(value: unknown, def = 1): number {
+  const n = typeof value === 'number' ? value : parseInt(String(value ?? ''), 10)
+  if (!Number.isFinite(n) || n < 1) return def
+  return Math.floor(n)
+}
+
+export function clampPageSize(value: unknown, def = 20, max = 100): number {
+  const n = typeof value === 'number' ? value : parseInt(String(value ?? ''), 10)
+  if (!Number.isFinite(n) || n < 1) return Math.min(def, max)
+  return Math.min(Math.floor(n), max)
+}
+
 /** 将请求 body 规范为普通对象，供校验函数使用 */
 export function asRecord(body: unknown): Record<string, unknown> {
   if (body && typeof body === 'object' && !Array.isArray(body)) {

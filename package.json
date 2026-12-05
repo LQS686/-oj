@@ -9,8 +9,10 @@
   "scripts": {
     "dev": "tsx --conditions=react-server server.ts",
     "dev:default": "next dev",
+    "dev:worker": "tsx --conditions=react-server judge-worker.ts",
     "build": "next build",
     "start": "tsx --conditions=react-server server.ts",
+    "start:worker": "tsx --conditions=react-server judge-worker.ts",
     "start:default": "next start",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -23,6 +25,8 @@
     "postinstall": "prisma generate",
     "db:push": "prisma db push",
     "db:seed": "tsx prisma/seed.ts",
+    "db:migrate": "tsx --conditions=react-server migrate.ts",
+    "db:reconcile": "tsx --conditions=react-server migrate.ts --reconcile",
     "db:studio": "prisma studio",
     "verify": "npm run typecheck && npm run lint && npm test -- --run"
   },

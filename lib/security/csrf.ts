@@ -13,6 +13,7 @@ import type { NextResponse } from 'next/server'
 import crypto from 'crypto'
 import { ApiError } from '@/lib/api/errors'
 import { isSecureAuthCookie } from '@/lib/auth/cookie'
+import { isSameOrigin } from './origin'
 import { CSRF_HEADER, CSRF_CONSTANTS } from './csrf-constants'
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
@@ -107,25 +108,12 @@ export function guardLargeUploadRequest(req: Request): Response | null {
       headers: { 'Content-Type': 'application/json' },
     })
 
-  // 同源校验（与 middleware.isAllowedOrigin 保持一致）
-  const host = req.headers.get('host')
-  if (!host) return bad('CSRF_REJECTED', '跨站请求被拒绝')
-  const origin = req.headers.get('origin')
-  const referer = req.headers.get('referer')
-  let sameOrigin = false
-  if (origin) {
-    try {
-      sameOrigin = new URL(origin).host === host
-    } catch {
-      sameOrigin = false
-    }
-  } else if (referer) {
-    try {
-      sameOrigin = new URL(referer).host === host
-    } catch {
-      sameOrigin = false
-    }
-  }
+  // 同源校验（与 middleware / server.ts 共用 lib/security/origin.ts）
+  const sameOrigin = isSameOrigin({
+    host: req.headers.get('host'),
+    origin: req.headers.get('origin'),
+    referer: req.headers.get('referer'),
+  })
   if (!sameOrigin) return bad('CSRF_REJECTED', '跨站请求被拒绝')
 
   // 双提交 Cookie（与 verifyCsrfToken 一致）
