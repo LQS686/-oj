@@ -205,6 +205,21 @@ service_health() {
     || echo "unknown"
 }
 
+# 带 profile 的服务健康检查。
+# worker 属于 split profile：`docker compose ps` 不带 --profile 时**看不到它**，
+# 直接用 service_health worker 会误报 missing（进而误报「worker 未运行」）。
+service_health_profile() {
+  local svc="$1" profile="$2"
+  local cid
+  cid="$(compose --profile "$profile" ps -q "$svc" 2>/dev/null | head -1 || true)"
+  if [[ -z "$cid" ]]; then
+    echo "missing"
+    return 0
+  fi
+  docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null \
+    || echo "unknown"
+}
+
 # restart: always 时崩溃容器不会停在 exited，需看 Restarting / RestartCount
 service_crash_looping() {
   local svc="$1"
@@ -1253,6 +1268,14 @@ fi
 # 不带 --profile split 只会启动 app/mongo/redis，提交会一直停在 PENDING。
 JUDGE_DRIVER="$(env_get JUDGE_QUEUE_DRIVER || echo memory)"
 if [[ "$JUDGE_DRIVER" == "redis" ]]; then
+  # profiles 是 Docker Compose v2 特性；宝塔上常见的独立版 docker-compose v1 不支持，
+  # 会在这里直接报错（比启动后「提交一直 PENDING」好排查）。
+  if [[ "$COMPOSE_KIND" != "plugin" ]]; then
+    err "JUDGE_QUEUE_DRIVER=redis 需要 Docker Compose v2（profiles 特性），当前是独立版 docker-compose"
+    echo "  方案一（推荐）：安装 compose 插件后重跑本脚本"
+    echo "  方案二：在 .env 改回 JUDGE_QUEUE_DRIVER=memory 后用单容器拓扑"
+    exit 1
+  fi
   info "JUDGE_QUEUE_DRIVER=redis：同时启动独立评测 worker（compose profile: split）"
   compose --profile split up -d
 else
@@ -1301,7 +1324,7 @@ fi
 
 # 评测拓扑自检：拆分拓扑下 worker 必须真的在跑，否则提交会一直 PENDING
 if [[ "$(env_get JUDGE_QUEUE_DRIVER || true)" == "redis" ]]; then
-  worker_state="$(service_health worker)"
+  worker_state="$(service_health_profile worker split)"
   if [[ "$worker_state" == "healthy" || "$worker_state" == "running" ]]; then
     info "评测 worker 运行中（${worker_state}）"
   else
