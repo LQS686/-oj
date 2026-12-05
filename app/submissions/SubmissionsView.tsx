@@ -17,7 +17,10 @@ import {
   Shield,
 } from 'lucide-react'
 import { formatTime, formatMemory, formatDateTime } from '@/lib/utils'
-import { NON_FINAL_STATUS_QUERY } from '@/lib/constants/submission-status'
+import {
+  NON_FINAL_STATUS_QUERY,
+  isNonFinalSubmissionStatus,
+} from '@/lib/constants/submission-status'
 import SubmissionStatusBadge from '@/components/submission/SubmissionStatusBadge'
 import { fetchWithCookie } from '@/lib/api/base'
 import { useUser } from '@/contexts/UserContext'
@@ -126,67 +129,77 @@ function SubmissionsContent({ initial }: { initial: SubmissionsInitialData }) {
     return () => window.clearTimeout(t)
   }, [keywordInput])
 
-  const fetchSubmissions = useCallback(async () => {
-    try {
-      setLoading(true)
-      const group = STATUS_GROUPS.find((g) => g.key === statusGroup)
-      const apiStatus = group?.status || statusParam || ''
+  /**
+   * @param silent 静默刷新：用于「有未终态提交时」的自动轮询。
+   *   不显示骨架、失败不清空列表——否则每 5 秒闪一次加载态，体验比不刷新还差。
+   */
+  const fetchSubmissions = useCallback(
+    async (silent = false) => {
+      try {
+        if (!silent) setLoading(true)
+        const group = STATUS_GROUPS.find((g) => g.key === statusGroup)
+        const apiStatus = group?.status || statusParam || ''
 
-      let response: Response
-      if (assignmentId && classId) {
-        const params = new URLSearchParams({
-          page: page.toString(),
-          limit: '20',
-        })
-        if (problemId) params.set('problemId', problemId)
-        if (userId) params.set('userId', userId)
-        if (apiStatus) params.set('status', apiStatus)
-        response = await fetchWithCookie(
-          `/api/classes/${classId}/assignments/${assignmentId}/submissions?${params}`
-        )
-      } else {
-        const params = new URLSearchParams({
-          page: page.toString(),
-          limit: '20',
-        })
-        if (problemId) params.set('problemId', problemId)
-        if (userId) params.set('userId', userId)
-        if (apiStatus) params.set('status', apiStatus)
-        if (language) params.set('language', language)
-        if (isAdmin && keyword) params.set('keyword', keyword)
-        response = await fetchWithCookie(`/api/submissions?${params}`)
-      }
+        let response: Response
+        if (assignmentId && classId) {
+          const params = new URLSearchParams({
+            page: page.toString(),
+            limit: '20',
+          })
+          if (problemId) params.set('problemId', problemId)
+          if (userId) params.set('userId', userId)
+          if (apiStatus) params.set('status', apiStatus)
+          response = await fetchWithCookie(
+            `/api/classes/${classId}/assignments/${assignmentId}/submissions?${params}`
+          )
+        } else {
+          const params = new URLSearchParams({
+            page: page.toString(),
+            limit: '20',
+          })
+          if (problemId) params.set('problemId', problemId)
+          if (userId) params.set('userId', userId)
+          if (apiStatus) params.set('status', apiStatus)
+          if (language) params.set('language', language)
+          if (isAdmin && keyword) params.set('keyword', keyword)
+          response = await fetchWithCookie(`/api/submissions?${params}`)
+        }
 
-      const data = await response.json()
-      if (data.success) {
-        setSubmissions(data.data.submissions || [])
-        const pag = data.data.pagination
-        setTotal(pag?.total ?? 0)
-        setTotalPages(pag?.totalPages || Math.ceil((pag?.total || 0) / 20) || 1)
-      } else {
-        setSubmissions([])
-        setTotal(0)
-        setTotalPages(1)
+        const data = await response.json()
+        if (data.success) {
+          setSubmissions(data.data.submissions || [])
+          const pag = data.data.pagination
+          setTotal(pag?.total ?? 0)
+          setTotalPages(pag?.totalPages || Math.ceil((pag?.total || 0) / 20) || 1)
+        } else if (!silent) {
+          setSubmissions([])
+          setTotal(0)
+          setTotalPages(1)
+        }
+      } catch {
+        // 静默刷新失败保留旧数据（网络抖动不该把列表清空）
+        if (!silent) {
+          setSubmissions([])
+          setTotal(0)
+          setTotalPages(1)
+        }
+      } finally {
+        setLoading(false)
       }
-    } catch {
-      setSubmissions([])
-      setTotal(0)
-      setTotalPages(1)
-    } finally {
-      setLoading(false)
-    }
-  }, [
-    page,
-    problemId,
-    userId,
-    statusParam,
-    statusGroup,
-    language,
-    keyword,
-    assignmentId,
-    classId,
-    isAdmin,
-  ])
+    },
+    [
+      page,
+      problemId,
+      userId,
+      statusParam,
+      statusGroup,
+      language,
+      keyword,
+      assignmentId,
+      classId,
+      isAdmin,
+    ]
+  )
 
   useDeferredEffect(() => {
     if (userLoading) return
@@ -197,6 +210,22 @@ function SubmissionsContent({ initial }: { initial: SubmissionsInitialData }) {
     }
     void fetchSubmissions()
   }, [fetchSubmissions, user, userLoading, requiresAuth])
+
+  /**
+   * 有未终态提交时自动刷新（5s，仅页面可见时）。
+   *
+   * 评测完成会通过 WebSocket 推送提交状态，但本列表页没有订阅 socket；
+   * 用户盯着列表等结果时只能手动刷新。这里做最小成本的兜底：
+   * 只在存在 PENDING/JUDGING/RUNNING 时轮询，终态后自动停。
+   */
+  const hasUnfinished = submissions.some((s) => isNonFinalSubmissionStatus(s.status))
+  useEffect(() => {
+    if (!hasUnfinished) return
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void fetchSubmissions(true)
+    }, 5000)
+    return () => window.clearInterval(timer)
+  }, [hasUnfinished, fetchSubmissions])
 
   const clearContextFilters = () => {
     setStatusGroup('all')

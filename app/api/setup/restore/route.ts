@@ -100,6 +100,18 @@ export const POST = async (req: Request) => {
             requireEmptyDatabase: true,
             onProgress: (p) => write(JSON.stringify({ type: 'progress', ...p })),
           })
+          // 审计：空库引导恢复没有登录态，但必须留痕（IP + 包大小 + 结果）
+          {
+            const { writeAuditLog, extractAuditContext } = await import('@/lib/audit')
+            const { ip, userAgent } = extractAuditContext(req as unknown as NextRequest)
+            void writeAuditLog({
+              action: 'backup.restore.setup',
+              resource: 'system',
+              ip,
+              userAgent,
+              details: { ok: true, bytes: upload.fileSize },
+            })
+          }
           write(JSON.stringify({ type: 'done', result }))
         } catch (err) {
           const msg = errorLike(err).message || '恢复失败'

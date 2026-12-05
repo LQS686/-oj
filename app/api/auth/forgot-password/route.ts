@@ -109,5 +109,29 @@ export const POST = withApi.public(async (req) => {
     return ok({ message: GENERIC_OK })
   }
 
+  // 审计：重置链接的签发是「账号接管」链条的起点，留痕便于事后追查
+  {
+    const { writeAuditLog, extractAuditContext } = await import('@/lib/audit')
+    const { ip, userAgent } = extractAuditContext(req)
+    void writeAuditLog({
+      action: 'auth.password.reset_requested',
+      resource: 'user',
+      userId: user.id,
+      ip,
+      userAgent,
+      details: { email: maskEmail(normalized) },
+    })
+  }
+
   return ok({ message: GENERIC_OK })
 })
+
+/** a***@example.com：审计里保留可关联性，但不落完整邮箱 */
+function maskEmail(email: string): string {
+  const at = email.indexOf('@')
+  if (at <= 0) return '***'
+  const name = email.slice(0, at)
+  const domain = email.slice(at + 1)
+  const head = name.slice(0, 1)
+  return `${head}***@${domain}`
+}

@@ -297,7 +297,7 @@ Route → withApi.public|auth|admin|systemAdmin|classRole
 - **首次 AC 原子化** — 新增 `UserSolved` 唯一索引集合，替代「先 `$inc` 再查是否首次」的两步；并发 AC 只 +1，重测回滚幂等
 - **数据迁移体系** — `migrate.ts`（`_migrations` 记录、幂等、`--status/--dry-run/--reconcile`）+ 首个回填迁移；部署脚本在 `prisma db push` 后自动执行
 - **部署脚本** — `.env` 模板新增 `JUDGE_QUEUE_DRIVER` / `JUDGE_WORKER_ENABLED` / `JUDGE_SANDBOX`；按驱动自动带 `--profile split` 启动；启动后校验 worker 状态；db push 后自动迁移（详见 [docs/BT_DEPLOY.md](docs/BT_DEPLOY.md) 第 16–18 条）
-- **可观测性 / 审计 / 校验** — `/api/health/ready`、`/api/metrics`（含 `judge_sandbox_enabled`、`judge_stream_*`）、`withApi` 管理写操作自动落 `AuditLog`、举报/班级/题单/公告接入 zod
+- **可观测性 / 审计 / 校验** — `/api/health/ready`、`/api/metrics`（含 `judge_sandbox_enabled`、`judge_stream_*`）、`withApi` 管理写操作自动落 `AuditLog`，并补齐登录成败/重置密码/整库恢复等非管理入口；举报/班级/题单/公告接入 zod
 - **列表页 SSR** — `/contests`、`/training`、`/rank`、`/classes`、`/submissions` 首屏改为服务端取数（客户端视图接收 `initial` 并跳过首屏重复请求），首屏不再先出骨架；筛选/翻页/无限滚动/socket 刷新语义不变
 - **告警 webhook（可选）** — `ALERT_WEBHOOK_URL` 配置后每分钟巡检「沙箱未启用 / Redis 不可用 / 队列积压 / 任务长期未 ACK」，同规则 15 分钟冷却，payload 带 `text` 兼容飞书/Slack
 - **编译期沙箱** — g++ 编译同样在 bwrap 内执行，堵住 `#include "/app/.env"` 把密钥编进编译错误回显的旁路

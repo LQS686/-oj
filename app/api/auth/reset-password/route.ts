@@ -54,5 +54,19 @@ export const POST = withApi.public(async (req) => {
   })
   clearUserCache(user.id)
 
+  // 审计：改密是最高危的账号操作之一（账号接管 / 找回），必须留痕
+  {
+    const { writeAuditLog, extractAuditContext } = await import('@/lib/audit')
+    const { ip, userAgent } = extractAuditContext(req)
+    void writeAuditLog({
+      action: 'auth.password.reset',
+      resource: 'user',
+      userId: user.id,
+      ip,
+      userAgent,
+      details: { via: 'reset-token' },
+    })
+  }
+
   return ok({ message: '密码重置成功，请使用新密码登录' })
 })

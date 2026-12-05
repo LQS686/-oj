@@ -30,7 +30,7 @@ interface RestoreOptions {
   allowOverwrite?: boolean
 }
 
-export const POST = withApi.systemAdmin(async (req) => {
+export const POST = withApi.systemAdmin(async (req, _ctx, { user }) => {
   // 本路由为保持大包请求体真流式，已被移出全局 proxy matcher；
   // 在此显式执行与全局中间件等价的同源校验（双提交 Cookie 已由 withApi 校验，
   // 同源层因移出 matcher 需补回，保证与 /api/setup/restore 一致）。
@@ -112,10 +112,36 @@ export const POST = withApi.systemAdmin(async (req) => {
             passphrase,
             onProgress: (p) => write(JSON.stringify({ type: 'progress', ...p })),
           })
+          // 审计：整库恢复是最高危操作，必须能回答「谁在什么时候恢复了哪个包」
+          {
+            const { writeAuditLog, extractAuditContext } = await import('@/lib/audit')
+            const { ip, userAgent } = extractAuditContext(req as NextRequest)
+            void writeAuditLog({
+              action: 'backup.restore',
+              resource: 'system',
+              userId: user.id,
+              ip,
+              userAgent,
+              details: {
+                ok: true,
+                bytes: upload.fileSize,
+                allowOverwrite: options.allowOverwrite === true,
+              },
+            })
+          }
           write(JSON.stringify({ type: 'done', result }))
         } catch (err) {
           const msg = errorLike(err).message || '恢复失败'
           logger.error('[restore] 恢复失败', { error: msg })
+          {
+            const { writeAuditLog } = await import('@/lib/audit')
+            void writeAuditLog({
+              action: 'backup.restore',
+              resource: 'system',
+              userId: user.id,
+              details: { ok: false, bytes: upload.fileSize, error: msg.slice(0, 200) },
+            })
+          }
           write(JSON.stringify({ type: 'error', message: msg }))
         } finally {
           // 恢复完成（成功/失败）后删除临时文件 + 释放互斥锁
