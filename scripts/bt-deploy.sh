@@ -36,6 +36,7 @@ FORCE_TYPE_CHECK=0
 ASSUME_YES=0
 CHECK_ONLY=0
 KEEP_BUILD_CACHE=0
+IMAGE_REF=""
 # 部署并发锁：两个部署同时跑会互相覆盖镜像/端口/数据库同步
 DEPLOY_LOCK_FILE="${DEPLOY_LOCK_FILE:-/var/lock/oj-deploy.lock}"
 # 构建资源阈值（可用环境变量覆盖：sudo BUILD_MIN_FREE_GB=10 bash scripts/bt-deploy.sh）
@@ -55,6 +56,7 @@ usage() {
   --no-build        跳过镜像构建，仅 up -d + 健康检查（配置热更适用）
   --prune           额外清空全部 BuildKit 缓存（默认已自动只保留最近一次构建缓存）
   --keep-cache      构建后不裁剪 BuildKit 缓存（默认裁剪到 ${BUILD_CACHE_KEEP_MB}MB）
+  --image <ref>     直接拉取预构建镜像（GitHub Actions 产物），跳过源码构建
   --check           只做资源预检（磁盘/内存/swap/缓存），不部署
   --skip-mirror     不写入 /etc/docker/daemon.json 镜像加速
   --skip-swap       不自动配置 swap（低配机器不建议跳过）
@@ -78,6 +80,7 @@ while [[ $# -gt 0 ]]; do
     --no-build) NO_BUILD=1; shift ;;
     --prune) DO_PRUNE=1; shift ;;
     --keep-cache) KEEP_BUILD_CACHE=1; shift ;;
+    --image) IMAGE_REF="${2:-}"; [[ -n "$IMAGE_REF" ]] || { err "--image 需要镜像地址"; exit 1; }; NO_BUILD=1; shift 2 ;;
     --check) CHECK_ONLY=1; shift ;;
     --skip-mirror) SKIP_MIRROR=1; shift ;;
     --skip-swap) SKIP_SWAP=1; shift ;;
@@ -1107,7 +1110,10 @@ else
     fi
     if [[ -n "$old_url" && "$old_url" != "$FRONTEND_URL" ]]; then
       warn "FRONTEND_URL: ${old_url} → ${FRONTEND_URL}（NEXT_PUBLIC_* 需重建镜像才生效）"
-      if [[ "$NO_BUILD" -eq 1 ]]; then
+      if [[ -n "$IMAGE_REF" ]]; then
+        # 镜像里的前端地址是 CI 构建时固化的，本机无法重建
+        warn "--image 模式下无法重建镜像：请在 CI 把 FRONTEND_URL 改一致后重新发布镜像"
+      elif [[ "$NO_BUILD" -eq 1 ]]; then
         warn "--no-build 与换域名冲突：将强制重新构建"
         NO_BUILD=0
       fi
@@ -1249,7 +1255,31 @@ if ! compose pull mongo redis; then
   warn "基础镜像拉取失败，将尝试使用本地已有镜像继续"
 fi
 
-if [[ "$NO_BUILD" -eq 1 ]]; then
+if [[ -n "$IMAGE_REF" ]]; then
+  # ------------------------------------------------------------
+  # 预构建镜像模式（GitHub Actions / 本地构建后推送，服务器只拉取）
+  # 服务器完全不跑 docker build：没有 next build 的内存峰值，也不产生 BuildKit 缓存
+  # ------------------------------------------------------------
+  step "拉取预构建镜像（跳过源码构建）"
+  echo "  镜像: ${IMAGE_REF}"
+  if ! docker pull "$IMAGE_REF"; then
+    err "镜像拉取失败：${IMAGE_REF}"
+    echo "  1) 确认镜像地址/标签是否正确（GitHub Actions 的 Release Image 任务会打印部署命令）"
+    echo "  2) 私有仓库需先登录：docker login <registry>"
+    echo "  3) 国内服务器拉 ghcr.io 可能超时，建议改用腾讯云 TCR / 阿里云 ACR"
+    exit 1
+  fi
+  docker tag "$IMAGE_REF" oj-platform:app
+
+  # 镜像里的 NEXT_PUBLIC_* 是构建时固化的，与服务器 .env 不一致会导致前端请求打到错误域名
+  img_frontend="$(docker image inspect "$IMAGE_REF" \
+    --format '{{ index .Config.Labels "dsoj.frontend-url" }}' 2>/dev/null || true)"
+  if [[ -n "$img_frontend" && "$img_frontend" != "$FRONTEND_URL" ]]; then
+    warn "镜像构建时固化的前端地址是 ${img_frontend}，与当前 .env 的 ${FRONTEND_URL} 不一致"
+    echo "  这会导致浏览器端请求发往错误域名。请在 CI 里把 FRONTEND_URL 变量改成一致的值后重新构建。"
+  fi
+  info "已拉取并标记为 oj-platform:app（本次不做源码构建）"
+elif [[ "$NO_BUILD" -eq 1 ]]; then
   step "跳过构建（--no-build）"
 else
   step "构建应用镜像（首次约 5-10 分钟；BuildKit 缓存可大幅加速后续构建）"

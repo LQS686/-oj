@@ -513,7 +513,58 @@ sudo bash scripts/bt-deploy.sh --yes --no-build
 1. 每次部署后看一眼 `docker system df`（脚本已自动打印）。
 2. 备份保留天数别设太大：`BACKUP_KEEP_DAYS`（默认 7）与 `BACKUP_KEEP_COUNT`（默认 7）。
 3. `scripts/oj-watchdog.sh` 已在内存/磁盘告急时自愈清理，可与本机制共存；它管「事后清理」，本机制管「事前拦截」。
-4. 长期最优解仍是**在 CI/本地构建镜像、服务器只 `docker pull`**：服务器不再承担构建内存与缓存开销，假死风险从根上消失。
+4. 长期最优解仍是**在 CI/本地构建镜像、服务器只 `docker pull`**：服务器不再承担构建内存与缓存开销，假死风险从根上消失。仓库已自带 `.github/workflows/release.yml`，配置见下一节。
+
+---
+
+## 在 GitHub Actions 构建镜像（服务器只拉取）
+
+Gitee 侧配置了「仓库镜像」后（Gitee → GitHub 自动同步），把构建交给 GitHub Actions 即可：
+**服务器不再执行 `docker build`**，只 `docker pull` 一个已经构建好的镜像，4G 内存 / 40G 盘的机器不会再被 `next build` 拖死。
+
+### 一次性配置（GitHub 仓库 → Settings → Secrets and variables → Actions）
+
+| 类型     | 名称                | 必填 | 说明                                                                                             |
+| -------- | ------------------- | ---- | ------------------------------------------------------------------------------------------------ |
+| Variable | `FRONTEND_URL`      | ✅   | 例如 `https://dsoj.run`。**`NEXT_PUBLIC_*` 在构建期固化进前端 JS，必须与服务器 `.env` 完全一致** |
+| Variable | `REGISTRY`          |      | 默认 `ghcr.io`；用腾讯云 TCR 填 `ccr.ccs.tencentyun.com`                                         |
+| Variable | `IMAGE_NAMESPACE`   |      | 默认 GitHub 用户名（小写）；TCR 填你的命名空间                                                   |
+| Secret   | `REGISTRY_USERNAME` |      | GHCR 可留空；TCR 填账号 ID / 子账号                                                              |
+| Secret   | `REGISTRY_PASSWORD` |      | GHCR 可留空（自动用 `GITHUB_TOKEN`）；TCR 填镜像仓库密码                                         |
+
+> GHCR 需要把仓库的 package 设为 public，或在服务器上 `docker login ghcr.io`。
+> 国内服务器拉 `ghcr.io` 常常很慢/超时，**推荐直接用腾讯云 TCR 或阿里云 ACR**（改动只有上面两个 Variable + 两个 Secret）。
+
+### 工作流做了什么（`.github/workflows/release.yml`）
+
+- 触发：push 到 `master/main`、打 `v*` tag、或手动 `workflow_dispatch`；
+- `verify` 由 `ci.yml` 负责（typecheck / lint / test / build），本工作流只做镜像；
+- 产出三个标签：`sha-<7位>`、`latest`、以及 git tag（打 tag 时）；
+- 镜像带 label `dsoj.frontend-url`，部署脚本会用它校验前端地址是否与服务器一致；
+- 构建缓存用 GitHub Actions Cache（`mode=min`，避免顶满 10G 配额）。
+
+### 服务器发布
+
+```bash
+cd /www/wwwroot/dashan-oj
+sudo git pull --ff-only
+
+# 方式 A：拉取 CI 构建的镜像（推荐；不构建、不吃内存、不产缓存）
+sudo bash scripts/bt-deploy.sh --image <registry>/<namespace>/dashan-oj:sha-abc1234 --yes
+
+# 方式 B：仍在服务器源码构建（保底路径，行为与之前一致）
+sudo bash scripts/bt-deploy.sh --yes
+```
+
+工作流运行结束后，Summary 里会直接打印可复制的 `--image` 命令。
+
+### 注意
+
+1. **`FRONTEND_URL` 三处必须一致**：GitHub Variable、服务器 `.env`、镜像构建参数。脚本发现镜像 label 与 `.env` 不一致会告警（不会自动改，因为改不了已构建的镜像）。
+2. **私有仓库有 Actions 额度**（免费 2000 分钟/月）；一次镜像构建约 15–25 分钟，公共仓库免费。
+3. **镜像仓库清理**：TCR/ACR 一般有保留策略，建议只保留最近 10 个 tag；GHCR 无自动清理，需手动删旧 package。
+4. **回退**：不带 `--image` 就是原来的源码构建，两条路径互不影响。
+5. 首次使用前建议在服务器手动验证网络：`docker pull <镜像地址>`，确认能拉通再跑部署脚本。
 
 ---
 

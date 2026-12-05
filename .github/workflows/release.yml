@@ -1,0 +1,124 @@
+# 构建并推送镜像（GitHub Actions 侧完成，服务器只负责 docker pull）
+#
+# 为什么单独一个 workflow：
+#   ci.yml 的 docker-build 只验证「能构建」（push: false），不产出可部署产物。
+#   服务器（4G 内存 / 40G 小盘）自己构建时，next build 的内存峰值会把整机拖到假死，
+#   把构建搬到 GitHub 之后，服务器只需要 pull 镜像，不产生 BuildKit 缓存与内存峰值。
+#
+# 前置配置（GitHub 仓库 Settings → Secrets and variables → Actions）：
+#   变量（Variables）：
+#     FRONTEND_URL        必填，例如 https://dsoj.run
+#                         注意：NEXT_PUBLIC_* 在**构建时**固化进前端 JS，
+#                         这里必须与服务器 .env 的 FRONTEND_URL 完全一致
+#     REGISTRY            选填，默认 ghcr.io；用腾讯云 TCR 时填 ccr.ccs.tencentyun.com
+#     IMAGE_NAMESPACE     选填，默认 <GitHub 用户名小写>；TCR 时填你的命名空间
+#   密钥（Secrets）：
+#     REGISTRY_USERNAME   GHCR 可留空；TCR 填腾讯云账号 ID 或子账号
+#     REGISTRY_PASSWORD   GHCR 可留空（用 GITHUB_TOKEN）；TCR 填镜像仓库密码
+#
+# 产物：
+#   <registry>/<namespace>/dashan-oj:sha-<7位提交>
+#   <registry>/<namespace>/dashan-oj:latest
+#   <registry>/<namespace>/dashan-oj:<git tag>（打 tag 触发时）
+#
+# 部署：
+#   sudo bash scripts/bt-deploy.sh --image <registry>/<namespace>/dashan-oj:sha-xxxxxxx --yes
+name: Release Image
+
+on:
+  push:
+    branches: [master, main]
+    tags: ['v*']
+  workflow_dispatch:
+
+# 同一分支只保留最新一次镜像发布，避免排队占用额度
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXT_TELEMETRY_DISABLED: '1'
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      # GHCR 推送需要 packages: write；用 TCR 时这两项无副作用
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 计算镜像名与标签
+        id: meta
+        env:
+          FRONTEND_URL: ${{ vars.FRONTEND_URL }}
+          REGISTRY: ${{ vars.REGISTRY || 'ghcr.io' }}
+          NAMESPACE: ${{ vars.IMAGE_NAMESPACE || github.repository_owner }}
+        run: |
+          # NEXT_PUBLIC_* 会被固化进前端 JS，地址错了整站接口都会打错域名。
+          # 所以这里宁可直接失败，也不猜一个默认值。
+          if [[ -z "${FRONTEND_URL}" ]]; then
+            echo "::error::未配置仓库变量 FRONTEND_URL（Settings → Secrets and variables → Actions → Variables）"
+            exit 1
+          fi
+          # 镜像路径必须全小写（GHCR 强制要求）
+          ns="$(printf '%s' "$NAMESPACE" | tr '[:upper:]' '[:lower:]')"
+          ref="${REGISTRY}/${ns}/dashan-oj"
+          short="$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)"
+          {
+            echo "ref=${ref}"
+            echo "sha_tag=${ref}:sha-${short}"
+            echo "latest_tag=${ref}:latest"
+            # tags 用多行块一次给全，避免 git_tag 为空时产生空标签
+            echo "tags<<DSOJ_TAGS_EOF"
+            echo "${ref}:sha-${short}"
+            echo "${ref}:latest"
+            if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+              echo "${ref}:${GITHUB_REF_NAME}"
+            fi
+            echo "DSOJ_TAGS_EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "目标镜像: ${ref}:sha-${short}"
+          echo "前端固化地址: ${FRONTEND_URL}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录镜像仓库
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ vars.REGISTRY || 'ghcr.io' }}
+          username: ${{ secrets.REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: 构建并推送
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          # 前端地址在构建期固化，必须与服务器一致
+          build-args: |
+            NEXT_PUBLIC_API_URL=${{ vars.FRONTEND_URL }}
+            NEXT_PUBLIC_BASE_URL=${{ vars.FRONTEND_URL }}
+            APT_MIRROR=mirrors.aliyun.com
+            NODE_MAX_OLD_SPACE_MB=6144
+            SKIP_TYPE_CHECK=false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            dsoj.frontend-url=${{ vars.FRONTEND_URL }}
+          # 第二次构建基本只重建变化的层；mode=max 吃 GitHub 缓存配额（10G），用 min 更稳
+          cache-from: type=gha
+          cache-to: type=gha,mode=min
+
+      - name: 输出部署命令
+        run: |
+          echo "### 镜像已推送" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "sudo bash scripts/bt-deploy.sh --image ${{ steps.meta.outputs.sha_tag }} --yes" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
